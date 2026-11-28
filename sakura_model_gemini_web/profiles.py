@@ -24,6 +24,7 @@ try:
         launch_local_browser,
         validate_loopback_cdp_url,
     )
+    from .sessions import CharacterSessionStore, DEFAULT_MAX_TURNS_PER_SESSION
     from .transport import DEFAULT_MODELS
 except ImportError:
     from cdp_driver import (  # type: ignore[no-redef]
@@ -35,6 +36,7 @@ except ImportError:
         launch_local_browser,
         validate_loopback_cdp_url,
     )
+    from sessions import CharacterSessionStore, DEFAULT_MAX_TURNS_PER_SESSION  # type: ignore[no-redef]
     from transport import DEFAULT_MODELS  # type: ignore[no-redef]
 
 SERVICE_KEY = "sakura.model.gemini_web"
@@ -143,6 +145,14 @@ def _normalize_thinking_levels(raw: Any) -> list[dict[str, Any]]:
     return result
 
 
+def _coerce_max_turns(value: Any) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_TURNS_PER_SESSION
+    return max(0, min(1000, parsed))
+
+
 def _normalize_profiles(raw_profiles: Any) -> list[dict[str, Any]]:
     if not isinstance(raw_profiles, list):
         return []
@@ -166,6 +176,11 @@ def _normalize_profiles(raw_profiles: Any) -> list[dict[str, Any]]:
         web_model = str(item.get("webModel") or "").strip()
         if web_model and _looks_like_legacy_thinking_item(web_model, web_model):
             web_model = ""
+        max_turns = (
+            _coerce_max_turns(item["maxTurnsPerSession"])
+            if "maxTurnsPerSession" in item
+            else DEFAULT_MAX_TURNS_PER_SESSION
+        )
         result.append(
             {
                 "profileId": profile_id,
@@ -177,6 +192,7 @@ def _normalize_profiles(raw_profiles: Any) -> list[dict[str, Any]]:
                 "webModels": web_models,
                 "thinkingLevel": str(item.get("thinkingLevel") or "").strip().lower(),
                 "thinkingLevels": _normalize_thinking_levels(item.get("thinkingLevels")),
+                "maxTurnsPerSession": max_turns,
                 "createdAt": item.get("createdAt", 0),
                 "models": _normalize_models(item.get("models")),
             }
@@ -196,6 +212,7 @@ class GeminiWebProfiles:
             "profiles": _normalize_profiles(raw.get("profiles")),
         }
         self.drivers: dict[str, tuple[str, GeminiWebCDPDriver]] = {}
+        self.session_stores: dict[str, CharacterSessionStore] = {}
         self.operations: dict[str, ProfileOperation] = {}
         self.connection_states: dict[str, dict[str, Any]] = {}
         self.usage: dict[str, dict[str, Any]] = {}
@@ -203,7 +220,17 @@ class GeminiWebProfiles:
         self.closed = False
         self._stop_event = threading.Event()
         self._usage_refresher: threading.Thread | None = None
+        self._active_character: tuple[str, str] = ("", "")
         self.logger = context.get("sakura.host.logging")
+        self._chat_host: Any = None
+        try:
+            self._chat_host = context.get("sakura.host.chat")
+        except Exception:
+            self._chat_host = None
+        try:
+            context.on("sakura.host.chat.state.changed", self._on_chat_state_changed)
+        except Exception:
+            pass
         context.config.on_change(self.apply_config)
         if "profiles" not in raw:
             if context.config.replace(deepcopy(self.active)) == "error":
@@ -299,6 +326,39 @@ class GeminiWebProfiles:
                 return
             self._refresh_usage_once()
 
+    def _on_chat_state_changed(self, payload: Any) -> None:
+        if not isinstance(payload, Mapping):
+            return
+        char_id = str(payload.get("characterId") or "").strip()
+        char_name = str(payload.get("characterName") or "").strip()
+        if char_id or char_name:
+            with self.lock:
+                self._active_character = (char_id, char_name)
+
+    def current_character(self) -> tuple[str, str]:
+        if self._chat_host is not None:
+            try:
+                facts = self._chat_host.current()
+                if isinstance(facts, Mapping):
+                    char_id = str(facts.get("characterId") or "").strip()
+                    char_name = str(facts.get("characterName") or "").strip()
+                    if char_id or char_name:
+                        with self.lock:
+                            self._active_character = (char_id, char_name)
+                        return char_id, char_name
+            except Exception:
+                pass
+        with self.lock:
+            return self._active_character
+
+    def session_store_for(self, profile_id: str) -> CharacterSessionStore:
+        with self.lock:
+            store = self.session_stores.get(profile_id)
+            if store is None:
+                store = CharacterSessionStore(self.context.data_path(f"sessions/{profile_id}.json"))
+                self.session_stores[profile_id] = store
+            return store
+
     def _profile(self, profile_id: str) -> dict[str, Any]:
         profile = next((item for item in self.active["profiles"] if item["profileId"] == profile_id), None)
         if profile is None:
@@ -373,6 +433,7 @@ class GeminiWebProfiles:
             }
 
     def resolve(self, profile_id: str, model_id: str) -> dict[str, Any]:
+        character_id, character_name = self.current_character()
         with self.lock:
             profile = self._profile(profile_id)
             self.describe(profile_id, model_id)
@@ -388,6 +449,11 @@ class GeminiWebProfiles:
                 "headless": bool(profile.get("headless", False)),
                 "webModel": web_model,
                 "thinkingLevel": thinking_level,
+                "maxTurnsPerSession": _coerce_max_turns(
+                    profile.get("maxTurnsPerSession", DEFAULT_MAX_TURNS_PER_SESSION)
+                ),
+                "characterId": character_id,
+                "characterName": character_name,
                 "model": model_id,
                 "timeout_seconds": int(self.active.get("timeout_seconds", 120) or 120),
             }
@@ -449,6 +515,7 @@ class GeminiWebProfiles:
                         **deepcopy(profile),
                         "connection": deepcopy(conn) if conn else {"checked": False, "inputReady": False},
                         "usage": deepcopy(self.usage.get(pid)),
+                        "characterSessions": self.session_store_for(pid).list_records(),
                         "operationResult": deepcopy(operation.result) if operation else {},
                     }
                 )
@@ -475,6 +542,7 @@ class GeminiWebProfiles:
                     "webModels": [],
                     "thinkingLevel": "",
                     "thinkingLevels": [],
+                    "maxTurnsPerSession": DEFAULT_MAX_TURNS_PER_SESSION,
                     "createdAt": request.get("createdAt", int(time.time() * 1000)),
                     "models": deepcopy(list(DEFAULT_MODELS)),
                 }
@@ -507,6 +575,11 @@ class GeminiWebProfiles:
             thinking_level = str(
                 request["thinkingLevel"] if "thinkingLevel" in request else current.get("thinkingLevel", "")
             ).strip().lower()
+            max_turns = (
+                _coerce_max_turns(request["maxTurnsPerSession"])
+                if "maxTurnsPerSession" in request
+                else _coerce_max_turns(current.get("maxTurnsPerSession", DEFAULT_MAX_TURNS_PER_SESSION))
+            )
 
             updated_profiles = []
             for item in self.active["profiles"]:
@@ -520,6 +593,7 @@ class GeminiWebProfiles:
                             "headless": headless,
                             "webModel": web_model,
                             "thinkingLevel": thinking_level,
+                            "maxTurnsPerSession": max_turns,
                         }
                     )
                 else:
@@ -546,6 +620,7 @@ class GeminiWebProfiles:
             if operation is not None:
                 operation.cancelled.set()
             driver_entry = self.drivers.pop(profile_id, None)
+            self.session_stores.pop(profile_id, None)
             self.connection_states.pop(profile_id, None)
             self.usage.pop(profile_id, None)
         if driver_entry is not None:

@@ -25,14 +25,14 @@ MAX_EMBEDDED_SCHEMA_CHARS = 12000
 DEFAULT_MODELS: tuple[dict[str, Any], ...] = (
     {
         "modelId": MODEL_NEW_CHAT,
-        "label": "Gemini Web（推荐 · 每次新对话）",
+        "label": "Gemini Web（每次新对话）",
         "contextWindowTokens": 128000,
         "inputModalities": ["text", "image"],
         "supportsTools": False,
     },
     {
         "modelId": MODEL_REUSE_TAB,
-        "label": "Gemini Web（复用当前标签页）",
+        "label": "Gemini Web（推荐 · 角色独立会话 / 自动命名）",
         "contextWindowTokens": 128000,
         "inputModalities": ["text", "image"],
         "supportsTools": False,
@@ -365,6 +365,8 @@ def execute(
     images: list[dict[str, str]] = []
 
     persona_key = ""
+    session_plan: dict[str, Any] | None = None
+    session_store = settings.get("sessionStore")
     if operation == "test_connection":
         prompt = "只回复 OK 两个字母，不要附加其他内容。"
         new_chat = model != MODEL_REUSE_TAB
@@ -376,19 +378,44 @@ def execute(
             new_chat = True
             include_history = True
         else:
-            inspect_fn = getattr(driver, "inspect_reuse_session", None)
-            if callable(inspect_fn):
+            prepare_fn = getattr(driver, "prepare_character_session", None)
+            character_id = str(settings.get("characterId") or "").strip()
+            character_name = str(settings.get("characterName") or "").strip()
+            character_key = character_id or persona_key or "default"
+            max_turns = int(settings.get("maxTurnsPerSession", 100) or 0)
+            if callable(prepare_fn) and (session_store is not None or character_id or character_name):
                 try:
-                    new_chat, include_history = inspect_fn(persona_key, cancel_checker=cancel_checker)
+                    session_plan = prepare_fn(
+                        character_key=character_key,
+                        character_id=character_id,
+                        character_name=character_name,
+                        persona_key=persona_key,
+                        max_turns=max_turns,
+                        store=session_store,
+                        cancel_checker=cancel_checker,
+                    )
                 except OperationCancelled:
                     raise
                 except GeminiDriverError as error:
                     raise ModelError(error.code, error.message) from error
                 except Exception as error:
                     raise ModelError("MODEL_REQUEST_FAILED", str(error)) from error
+                new_chat = bool(session_plan.get("openNewChat"))
+                include_history = bool(session_plan.get("includeHistory"))
             else:
-                new_chat = False
-                include_history = getattr(driver, "turn_count", 0) == 0
+                inspect_fn = getattr(driver, "inspect_reuse_session", None)
+                if callable(inspect_fn):
+                    try:
+                        new_chat, include_history = inspect_fn(persona_key, cancel_checker=cancel_checker)
+                    except OperationCancelled:
+                        raise
+                    except GeminiDriverError as error:
+                        raise ModelError(error.code, error.message) from error
+                    except Exception as error:
+                        raise ModelError("MODEL_REQUEST_FAILED", str(error)) from error
+                else:
+                    new_chat = False
+                    include_history = getattr(driver, "turn_count", 0) == 0
         prompt, images = build_request_payload(
             messages,
             include_history=include_history,
@@ -426,6 +453,21 @@ def execute(
     except Exception as error:
         raise ModelError("MODEL_REQUEST_FAILED", str(error)) from error
 
+    session_record: dict[str, Any] | None = None
+    if session_plan is not None:
+        finalize_fn = getattr(driver, "finalize_character_session", None)
+        if callable(finalize_fn):
+            try:
+                session_record = finalize_fn(
+                    session_plan,
+                    store=session_store,
+                    cancel_checker=cancel_checker,
+                )
+            except OperationCancelled:
+                raise
+            except Exception:
+                session_record = None
+
     if json_mode:
         reply_text = extract_json_payload(reply_text)
 
@@ -443,5 +485,13 @@ def execute(
             "model": model,
             "sessionMode": "new_chat" if new_chat else "reuse_tab",
             "imageCount": len(images),
+            **(
+                {
+                    "sessionTitle": session_record["title"],
+                    "sessionTurnCount": session_record["turnCount"],
+                }
+                if isinstance(session_record, Mapping)
+                else {}
+            ),
         },
     }

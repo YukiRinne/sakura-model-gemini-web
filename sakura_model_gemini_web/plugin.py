@@ -22,8 +22,12 @@ class GeminiWebModelPlugin(ModelProvider):
     def execute(self, settings, request, **kwargs):
         if kwargs.get("operation") == "list_models":
             return execute_transport(None, settings, request, **kwargs)
-        driver = self.profiles.driver_for(settings["profileId"], settings.get("cdpUrl"))
-        return execute_transport(driver, settings, request, **kwargs)
+        profile_id = settings["profileId"]
+        driver = self.profiles.driver_for(profile_id, settings.get("cdpUrl"))
+        exec_settings = dict(settings)
+        if kwargs.get("operation", "generate") == "generate":
+            exec_settings["sessionStore"] = self.profiles.session_store_for(profile_id)
+        return execute_transport(driver, exec_settings, request, **kwargs)
 
     def diagnostic_secrets(self, settings):
         return ()

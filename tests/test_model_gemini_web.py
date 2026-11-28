@@ -35,6 +35,11 @@ from sakura_model_gemini_web.cdp_driver import (
 )
 from sakura_model_gemini_web.plugin import GeminiWebModelPlugin
 from sakura_model_gemini_web.profiles import _normalize_models, _normalize_web_models
+from sakura_model_gemini_web.sessions import (
+    CharacterSessionStore,
+    format_session_title,
+    parse_sidebar_character_sessions,
+)
 from sakura_model_gemini_web.transport import (
     MAX_IMAGES_PER_REQUEST,
     MODEL_NEW_CHAT,
@@ -272,9 +277,16 @@ class _MockContext:
             def register_provider(self, descriptor: dict[str, Any], *, catalog: Any) -> None:
                 ctx.providers.append({"descriptor": descriptor, "catalog": catalog})
 
+        self.active_character = {"characterId": "char_tsubaki", "characterName": "朱雀院椿"}
+
+        class _ChatHost:
+            def current(self) -> dict[str, Any]:
+                return {"sessionId": "sess-1", **ctx.active_character, "idle": True}
+
         self._logger = _Logger()
         self._settings = _Settings()
         self._model_slots = _ModelSlots()
+        self._chat = _ChatHost()
 
     def data_path(self, relative: str) -> Path:
         return self._data_root / relative
@@ -288,6 +300,7 @@ class _MockContext:
             "sakura.host.model_slots.v2": self._model_slots,
             "sakura.host.settings": self._settings,
             "sakura.host.logging": self._logger,
+            "sakura.host.chat": self._chat,
         }[key]
 
     def provide(self, key: str, service: Any, *, exports=()) -> None:
@@ -840,6 +853,204 @@ def test_reuse_tab_character_switch_and_blank_new_session_injection() -> None:
     execute_transport(driver, settings, {"messages": char_b_msgs}, cancel_checker=lambda: None, progress=None)
     assert driver.calls[-1]["new_chat"] is False
     assert "[System]\n你是角色B（Ciallo）" in driver.calls[-1]["prompt"]
+
+
+def test_per_character_independent_sessions_naming_rotation_and_restart(tmp_path: Path) -> None:
+    assert format_session_title("朱雀院椿", 1) == "朱雀院椿1"
+    assert format_session_title("朱雀院椿", 2) == "朱雀院椿2"
+
+    found = parse_sidebar_character_sessions(
+        [
+            {"href": "/app/1111111111", "title": "朱雀院椿1"},
+            {"href": "/app/2222222222", "title": "朱雀院椿2"},
+            {"href": "/app/3333333333", "title": "夜乃桜1"},
+        ],
+        "朱雀院椿",
+    )
+    assert found == {
+        "sessionIndex": 2,
+        "sessionUrl": "https://gemini.google.com/app/2222222222",
+        "title": "朱雀院椿2",
+    }
+
+    store_path = tmp_path / "sessions" / "p1.json"
+    store = CharacterSessionStore(store_path)
+
+    class _MockMultiChatDriver:
+        def __init__(self) -> None:
+            self.chats: dict[str, dict[str, Any]] = {}
+            self.current_url = "https://gemini.google.com/app"
+            self.seq = 0
+            self.calls: list[dict[str, Any]] = []
+            self.renames: list[tuple[str, str]] = []
+
+        def prepare_character_session(
+            self,
+            *,
+            character_key: str,
+            character_id: str,
+            character_name: str,
+            persona_key: str,
+            max_turns: int,
+            store: CharacterSessionStore | None,
+            cancel_checker: Any = None,
+        ) -> dict[str, Any]:
+            rec = store.get(character_key) if store else None
+            if rec is None or not rec.get("sessionUrl"):
+                return {
+                    "characterKey": character_key,
+                    "characterId": character_id,
+                    "characterName": character_name,
+                    "personaKey": persona_key,
+                    "sessionIndex": 1,
+                    "targetTitle": format_session_title(character_name, 1),
+                    "baseTurnCount": 0,
+                    "openNewChat": True,
+                    "includeHistory": True,
+                    "needsRename": True,
+                    "sessionUrl": "",
+                }
+            if max_turns > 0 and rec["turnCount"] >= max_turns:
+                next_idx = rec["sessionIndex"] + 1
+                return {
+                    "characterKey": character_key,
+                    "characterId": character_id,
+                    "characterName": character_name,
+                    "personaKey": persona_key,
+                    "sessionIndex": next_idx,
+                    "targetTitle": format_session_title(character_name, next_idx),
+                    "baseTurnCount": 0,
+                    "openNewChat": True,
+                    "includeHistory": True,
+                    "needsRename": True,
+                    "sessionUrl": "",
+                }
+            self.current_url = rec["sessionUrl"]
+            return {
+                "characterKey": character_key,
+                "characterId": character_id,
+                "characterName": character_name,
+                "personaKey": persona_key,
+                "sessionIndex": rec["sessionIndex"],
+                "targetTitle": format_session_title(character_name, rec["sessionIndex"]),
+                "baseTurnCount": rec["turnCount"],
+                "openNewChat": False,
+                "includeHistory": False,
+                "needsRename": not rec.get("renamed", False),
+                "sessionUrl": rec["sessionUrl"],
+            }
+
+        def send_message(self, prompt: str, *, new_chat: bool = False, **_kwargs: Any) -> str:
+            if new_chat or self.current_url == "https://gemini.google.com/app":
+                self.seq += 1
+                self.current_url = f"https://gemini.google.com/app/conv{self.seq:06d}"
+                self.chats[self.current_url] = {"turns": 0, "title": ""}
+            self.chats[self.current_url]["turns"] += 1
+            self.calls.append({"url": self.current_url, "new_chat": new_chat, "prompt": prompt})
+            return "OK"
+
+        def finalize_character_session(
+            self,
+            plan: dict[str, Any],
+            *,
+            store: CharacterSessionStore | None,
+            cancel_checker: Any = None,
+        ) -> dict[str, Any] | None:
+            if plan.get("needsRename"):
+                self.chats[self.current_url]["title"] = plan["targetTitle"]
+                self.renames.append((self.current_url, plan["targetTitle"]))
+            assert store is not None
+            return store.upsert(
+                plan["characterKey"],
+                character_id=plan["characterId"],
+                character_name=plan["characterName"],
+                persona_key=plan["personaKey"],
+                session_index=plan["sessionIndex"],
+                session_url=self.current_url,
+                turn_count=plan["baseTurnCount"] + 1,
+                renamed=True,
+            )
+
+    driver = _MockMultiChatDriver()
+    tsubaki_msgs = [{"role": "system", "content": "你是朱雀院椿"}, {"role": "user", "content": "早上好"}]
+    sakura_msgs = [{"role": "system", "content": "你是夜乃桜"}, {"role": "user", "content": "晚上好"}]
+
+    # Turn 1 for 朱雀院椿 -> creates 朱雀院椿1 & injects character card.
+    res1 = execute_transport(
+        driver,
+        {
+            "model": MODEL_REUSE_TAB,
+            "characterId": "c_tsubaki",
+            "characterName": "朱雀院椿",
+            "maxTurnsPerSession": 2,
+            "sessionStore": store,
+        },
+        {"messages": tsubaki_msgs},
+        cancel_checker=lambda: None,
+        progress=None,
+    )
+    assert res1["diagnostics"]["sessionTitle"] == "朱雀院椿1"
+    assert res1["diagnostics"]["sessionTurnCount"] == 1
+    assert "[System]\n你是朱雀院椿" in driver.calls[-1]["prompt"]
+    tsubaki_url_1 = driver.calls[-1]["url"]
+
+    # Switch to 夜乃桜 -> creates separate 夜乃桜1 session.
+    res2 = execute_transport(
+        driver,
+        {
+            "model": MODEL_REUSE_TAB,
+            "characterId": "c_sakura",
+            "characterName": "夜乃桜",
+            "maxTurnsPerSession": 2,
+            "sessionStore": store,
+        },
+        {"messages": sakura_msgs},
+        cancel_checker=lambda: None,
+        progress=None,
+    )
+    assert res2["diagnostics"]["sessionTitle"] == "夜乃桜1"
+    assert driver.calls[-1]["url"] != tsubaki_url_1
+
+    # Switch back to 朱雀院椿 -> resumes 朱雀院椿1 (turn 2/2) without creating a new chat!
+    res3 = execute_transport(
+        driver,
+        {
+            "model": MODEL_REUSE_TAB,
+            "characterId": "c_tsubaki",
+            "characterName": "朱雀院椿",
+            "maxTurnsPerSession": 2,
+            "sessionStore": store,
+        },
+        {"messages": [*tsubaki_msgs, {"role": "assistant", "content": "早安"}, {"role": "user", "content": "第二轮"}]},
+        cancel_checker=lambda: None,
+        progress=None,
+    )
+    assert driver.calls[-1]["url"] == tsubaki_url_1
+    assert driver.calls[-1]["new_chat"] is False
+    assert res3["diagnostics"]["sessionTurnCount"] == 2
+
+    # Simulate Sakura restart (reload store from disk!) -> Turn 3 hits maxTurns=2,
+    # automatically opens 朱雀院椿2 and RE-INJECTS character card!
+    reloaded_store = CharacterSessionStore(store_path)
+    res4 = execute_transport(
+        driver,
+        {
+            "model": MODEL_REUSE_TAB,
+            "characterId": "c_tsubaki",
+            "characterName": "朱雀院椿",
+            "maxTurnsPerSession": 2,
+            "sessionStore": reloaded_store,
+        },
+        {"messages": [*tsubaki_msgs, {"role": "assistant", "content": "早安"}, {"role": "user", "content": "第101轮"}]},
+        cancel_checker=lambda: None,
+        progress=None,
+    )
+    assert res4["diagnostics"]["sessionTitle"] == "朱雀院椿2"
+    assert res4["diagnostics"]["sessionTurnCount"] == 1
+    assert driver.calls[-1]["new_chat"] is True
+    assert driver.calls[-1]["url"] != tsubaki_url_1
+    assert "[System]\n你是朱雀院椿" in driver.calls[-1]["prompt"]
+    assert [title for _url, title in driver.renames] == ["朱雀院椿1", "夜乃桜1", "朱雀院椿2"]
 
 
 def test_multimodal_screen_awareness_payload_and_legacy_model_upgrade(tmp_path: Path) -> None:

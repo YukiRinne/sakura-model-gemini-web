@@ -16,6 +16,25 @@ from pathlib import Path
 from typing import Any, Callable, TypeVar
 from urllib.parse import urlparse
 
+try:
+    from .sessions import (
+        CharacterSessionStore,
+        DEFAULT_MAX_TURNS_PER_SESSION,
+        canonical_session_url,
+        extract_conversation_id,
+        format_session_title,
+        parse_sidebar_character_sessions,
+    )
+except ImportError:
+    from sessions import (  # type: ignore[no-redef]
+        CharacterSessionStore,
+        DEFAULT_MAX_TURNS_PER_SESSION,
+        canonical_session_url,
+        extract_conversation_id,
+        format_session_title,
+        parse_sidebar_character_sessions,
+    )
+
 T = TypeVar("T")
 
 GEMINI_APP_URL = "https://gemini.google.com/app"
@@ -167,6 +186,19 @@ _THINKING_LEVEL_CANONICAL: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^(?:中|medium|balanced|深度适中)(?:\b|\s|·|$)", re.IGNORECASE), "medium"),
     (re.compile(r"^(?:高|high|deep|超级详尽|超級詳盡)(?:\b|\s|·|$)", re.IGNORECASE), "high"),
 )
+
+_SIDEBAR_CONVERSATIONS_JS = r"""() => {
+    const results = [];
+    const seen = new Set();
+    for (const link of document.querySelectorAll('a[href*="/app/"]')) {
+        const href = (link.getAttribute('href') || '').trim();
+        const title = (link.innerText || '').trim().split('\n')[0].trim();
+        if (!href || !title || seen.has(href)) continue;
+        seen.add(href);
+        results.push({ href, title });
+    }
+    return results;
+}"""
 
 _LIST_WEB_MODELS_JS = r"""() => {
     const radios = [...document.querySelectorAll('[role="menuitemradio"], .bard-mode-list-button')];
@@ -834,6 +866,334 @@ class GeminiWebCDPDriver:
                     cancel_checker=cancel_checker,
                 )
             )
+
+    def prepare_character_session(
+        self,
+        *,
+        character_key: str,
+        character_id: str = "",
+        character_name: str = "",
+        persona_key: str = "",
+        max_turns: int = DEFAULT_MAX_TURNS_PER_SESSION,
+        store: CharacterSessionStore | None = None,
+        cancel_checker: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve per-character Gemini Web session (resume, switch, or rotate at max_turns)."""
+        with self._busy_lock:
+            if cancel_checker is not None:
+                cancel_checker()
+            return self._worker.submit(
+                lambda: self._prepare_character_session_impl(
+                    character_key=str(character_key or persona_key or "default"),
+                    character_id=str(character_id or ""),
+                    character_name=str(character_name or ""),
+                    persona_key=str(persona_key or ""),
+                    max_turns=max(0, int(max_turns)),
+                    store=store,
+                    cancel_checker=cancel_checker,
+                )
+            )
+
+    def finalize_character_session(
+        self,
+        plan: dict[str, Any],
+        *,
+        store: CharacterSessionStore | None = None,
+        cancel_checker: Callable[[], None] | None = None,
+    ) -> dict[str, Any] | None:
+        """Persist updated turn count & URL, and auto-rename the Gemini conversation if needed."""
+        with self._busy_lock:
+            if cancel_checker is not None:
+                cancel_checker()
+            return self._worker.submit(
+                lambda: self._finalize_character_session_impl(
+                    plan,
+                    store=store,
+                    cancel_checker=cancel_checker,
+                )
+            )
+
+    @staticmethod
+    def _ensure_sidebar_open(page: Any) -> None:
+        try:
+            links = page.locator('a[href*="/app/"]')
+            if links.count() > 0 and links.first.is_visible():
+                return
+            toggle = page.locator(
+                '[data-test-id="side-nav-menu-button"], button[aria-label*="主菜单"], button[aria-label*="Main menu" i]'
+            ).first
+            if toggle.count() > 0 and toggle.is_visible():
+                toggle.click(timeout=1500)
+                deadline = time.monotonic() + 1.2
+                while time.monotonic() < deadline:
+                    if links.count() > 0 and links.first.is_visible():
+                        return
+                    time.sleep(0.1)
+        except Exception:
+            pass
+
+    @classmethod
+    def _read_sidebar_conversations(cls, page: Any) -> list[dict[str, str]]:
+        cls._ensure_sidebar_open(page)
+        try:
+            raw = page.evaluate(_SIDEBAR_CONVERSATIONS_JS) or []
+            return [item for item in raw if isinstance(item, dict)]
+        except Exception:
+            return []
+
+    @classmethod
+    def _rename_conversation_on_page(
+        cls,
+        page: Any,
+        conv_url: str,
+        new_title: str,
+        *,
+        cancel_checker: Callable[[], None] | None = None,
+    ) -> bool:
+        conv_id = extract_conversation_id(conv_url)
+        target_title = str(new_title or "").strip()
+        if not conv_id or not target_title:
+            return False
+
+        cls._ensure_sidebar_open(page)
+        link_sel = f'a[href*="/app/{conv_id}"]'
+        deadline = time.monotonic() + 5.0
+        link = page.locator(link_sel).first
+        while time.monotonic() < deadline:
+            if cancel_checker is not None:
+                cancel_checker()
+            try:
+                if link.count() > 0 and link.is_visible():
+                    break
+            except Exception:
+                pass
+            time.sleep(0.25)
+        try:
+            if link.count() == 0:
+                return False
+            current_title = str(link.inner_text() or "").strip().splitlines()[0].strip()
+            if current_title == target_title:
+                return True
+        except Exception:
+            return False
+
+        try:
+            item_container = link.locator(
+                'xpath=ancestor::*[@data-test-id="conversation"][1]'
+            ).first
+            if item_container.count() == 0:
+                item_container = link.locator("xpath=..").first
+            item_container.hover(timeout=1500)
+            time.sleep(0.15)
+            actions_btn = item_container.locator(
+                '[data-test-id="actions-menu-button"] button, button[aria-label*="更多"], button[aria-label*="More" i]'
+            ).first
+            if actions_btn.count() == 0:
+                return False
+            actions_btn.click(force=True, timeout=2000)
+
+            rename_btn = page.locator('[data-test-id="rename-button"]').first
+            btn_deadline = time.monotonic() + 2.0
+            while time.monotonic() < btn_deadline:
+                if rename_btn.count() > 0 and rename_btn.is_visible():
+                    break
+                time.sleep(0.1)
+            if rename_btn.count() == 0:
+                page.keyboard.press("Escape")
+                return False
+            rename_btn.click(timeout=2000)
+
+            dialog_input = page.locator('mat-dialog-container input, [role="dialog"] input').first
+            inp_deadline = time.monotonic() + 2.0
+            while time.monotonic() < inp_deadline:
+                if dialog_input.count() > 0 and dialog_input.is_visible():
+                    break
+                time.sleep(0.1)
+            if dialog_input.count() == 0:
+                page.keyboard.press("Escape")
+                return False
+            dialog_input.fill(target_title)
+            time.sleep(0.15)
+
+            confirm_btn = page.locator(
+                'mat-dialog-container button:has-text("重命名"), '
+                'mat-dialog-container button:has-text("Rename"), '
+                'mat-dialog-container button:has-text("保存"), '
+                'mat-dialog-container button:has-text("Save"), '
+                '[role="dialog"] button:has-text("重命名"), '
+                '[role="dialog"] button:has-text("Rename")'
+            ).first
+            if confirm_btn.count() > 0 and not confirm_btn.is_disabled():
+                confirm_btn.click(timeout=2000)
+            else:
+                dialog_input.press("Enter")
+
+            close_deadline = time.monotonic() + 2.0
+            while time.monotonic() < close_deadline:
+                if page.locator('mat-dialog-container input, [role="dialog"] input').count() == 0:
+                    return True
+                time.sleep(0.1)
+            return True
+        except Exception:
+            try:
+                page.keyboard.press("Escape")
+                time.sleep(0.1)
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            return False
+
+    def _prepare_character_session_impl(
+        self,
+        *,
+        character_key: str,
+        character_id: str,
+        character_name: str,
+        persona_key: str,
+        max_turns: int,
+        store: CharacterSessionStore | None,
+        cancel_checker: Callable[[], None] | None,
+    ) -> dict[str, Any]:
+        page = self._ensure_page(navigate_new_chat=False)
+        self._find_input(page, timeout_ms=5000)
+
+        record = store.get(character_key) if store is not None else None
+        if record is None and character_name:
+            sidebar_items = self._read_sidebar_conversations(page)
+            matched = parse_sidebar_character_sessions(sidebar_items, character_name)
+            if matched is not None:
+                record = {
+                    "characterKey": character_key,
+                    "characterId": character_id,
+                    "characterName": character_name,
+                    "personaKey": persona_key,
+                    "sessionIndex": matched["sessionIndex"],
+                    "sessionUrl": matched["sessionUrl"],
+                    "title": matched["title"],
+                    "turnCount": 0,
+                    "renamed": True,
+                }
+
+        def _fresh_plan(index: int, *, force_nav: bool | None = None) -> dict[str, Any]:
+            if force_nav is None:
+                cur_count, _ = self._snapshot_responses(page)
+                need_nav = cur_count > 0 or bool(extract_conversation_id(str(getattr(page, "url", "") or "")))
+            else:
+                need_nav = force_nav
+            return {
+                "characterKey": character_key,
+                "characterId": character_id,
+                "characterName": character_name,
+                "personaKey": persona_key,
+                "sessionIndex": index,
+                "targetTitle": format_session_title(character_name, index) if character_name else "",
+                "baseTurnCount": 0,
+                "openNewChat": need_nav,
+                "includeHistory": True,
+                "needsRename": bool(character_name),
+                "sessionUrl": "",
+            }
+
+        if record is None or not record.get("sessionUrl"):
+            start_idx = int(record["sessionIndex"]) if record else 1
+            return _fresh_plan(start_idx)
+
+        saved_turns = max(0, int(record.get("turnCount") or 0))
+        saved_index = max(1, int(record.get("sessionIndex") or 1))
+        if max_turns > 0 and saved_turns >= max_turns:
+            return _fresh_plan(saved_index + 1, force_nav=True)
+
+        target_url = canonical_session_url(record["sessionUrl"])
+        target_conv_id = extract_conversation_id(target_url)
+        current_conv_id = extract_conversation_id(str(getattr(page, "url", "") or ""))
+        if target_conv_id and current_conv_id != target_conv_id:
+            if cancel_checker is not None:
+                cancel_checker()
+            page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+            self._find_input(page, timeout_ms=6000)
+            # Give Angular a moment to hydrate conversation history messages.
+            wait_deadline = time.monotonic() + 2.5
+            while time.monotonic() < wait_deadline:
+                live_count, _ = self._snapshot_responses(page)
+                if live_count > 0:
+                    break
+                time.sleep(0.15)
+
+        actual_conv_id = extract_conversation_id(str(getattr(page, "url", "") or ""))
+        live_count, _ = self._snapshot_responses(page)
+        if not actual_conv_id or actual_conv_id != target_conv_id or live_count == 0:
+            # Conversation was deleted or redirected to a blank chat -> start a clean new one.
+            next_index = saved_index + 1 if saved_turns > 0 else saved_index
+            return _fresh_plan(next_index)
+
+        effective_turns = max(saved_turns, live_count)
+        if max_turns > 0 and effective_turns >= max_turns:
+            return _fresh_plan(saved_index + 1, force_nav=True)
+
+        persona_edited = bool(
+            persona_key and record.get("personaKey") and persona_key != record["personaKey"]
+        )
+        return {
+            "characterKey": character_key,
+            "characterId": character_id,
+            "characterName": character_name,
+            "personaKey": persona_key,
+            "sessionIndex": saved_index,
+            "targetTitle": format_session_title(character_name, saved_index) if character_name else record.get("title", ""),
+            "baseTurnCount": effective_turns,
+            "openNewChat": False,
+            "includeHistory": persona_edited,
+            "needsRename": bool(character_name) and (not record.get("renamed", False)),
+            "sessionUrl": canonical_session_url(str(getattr(page, "url", "") or "")) or target_url,
+        }
+
+    def _finalize_character_session_impl(
+        self,
+        plan: dict[str, Any],
+        *,
+        store: CharacterSessionStore | None,
+        cancel_checker: Callable[[], None] | None,
+    ) -> dict[str, Any] | None:
+        page = self._page
+        final_url = canonical_session_url(str(getattr(page, "url", "") or "")) if page is not None else ""
+        if page is not None and not final_url:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if cancel_checker is not None:
+                    cancel_checker()
+                final_url = canonical_session_url(str(getattr(page, "url", "") or ""))
+                if final_url:
+                    break
+                time.sleep(0.2)
+        if not final_url:
+            final_url = str(plan.get("sessionUrl") or "")
+
+        renamed = not bool(plan.get("needsRename"))
+        target_title = str(plan.get("targetTitle") or "").strip()
+        if page is not None and plan.get("needsRename") and final_url and target_title:
+            renamed = self._rename_conversation_on_page(
+                page,
+                final_url,
+                target_title,
+                cancel_checker=cancel_checker,
+            )
+
+        new_turn_count = max(1, int(plan.get("baseTurnCount") or 0) + 1)
+        self._turn_count = new_turn_count
+        self._active_persona_key = str(plan.get("personaKey") or "")
+
+        if store is not None and final_url:
+            return store.upsert(
+                str(plan["characterKey"]),
+                character_id=str(plan.get("characterId") or ""),
+                character_name=str(plan.get("characterName") or ""),
+                persona_key=str(plan.get("personaKey") or ""),
+                session_index=int(plan.get("sessionIndex") or 1),
+                session_url=final_url,
+                turn_count=new_turn_count,
+                renamed=renamed,
+            )
+        return None
 
     def inspect_reuse_session(
         self,

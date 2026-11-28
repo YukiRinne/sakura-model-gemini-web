@@ -20,6 +20,9 @@ export function mount(context) {
     .gemini-web-reply { padding: 12px; background: var(--tint-faint); border-radius: var(--radius-sm); font-size: 13px; }
     .gemini-web-copy { justify-self: start; }
     .gemini-web-feedback { display: grid; gap: 8px; min-width: 0; }
+    .gemini-web-session-list { display: grid; gap: 6px; font-size: 13px; }
+    .gemini-web-session-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 10px; background: var(--tint-faint); border-radius: var(--radius-sm); }
+    .gemini-web-session-item strong { color: var(--sakura-primary); font-variant-numeric: tabular-nums; }
   `);
   document.adoptedStyleSheets = [...document.adoptedStyleSheets, style];
 
@@ -189,6 +192,27 @@ function createProfilePanel(context, initial, apply) {
   modeSelect.value = initial.headless ? "headless" : "visible";
   modeRow.append(modeLabel, modeSelect);
 
+  const maxTurnsRow = node("div", "form-row");
+  const maxTurnsLabel = node("label", "", "单会话轮数上限");
+  const maxTurnsInput = node("input");
+  maxTurnsInput.type = "number";
+  maxTurnsInput.min = "0";
+  maxTurnsInput.max = "1000";
+  maxTurnsInput.step = "1";
+  maxTurnsInput.id = `gemini-web-max-turns-${initial.profileId}`;
+  maxTurnsLabel.htmlFor = maxTurnsInput.id;
+  maxTurnsInput.value = String(initial.maxTurnsPerSession ?? 100);
+  maxTurnsRow.append(maxTurnsLabel, maxTurnsInput);
+
+  const sessionCard = node("section", "gemini-web-card");
+  sessionCard.setAttribute("aria-label", "角色独立会话");
+  const sessionList = node("div", "gemini-web-session-list");
+  const sessionHint = node(
+    "p",
+    "detail-desc",
+    "使用“角色独立会话”模型时，每个角色会自动维护独立 Gemini 会话并命名为“角色名+序号”；满设定轮数后自动新开会话并重新注入角色卡（填 0 表示不自动换新）。"
+  );
+
   const accountLabel = node("p", "provider-account-identity");
   const hint = node("p", "detail-desc");
 
@@ -246,6 +270,7 @@ function createProfilePanel(context, initial, apply) {
   let webModelSnapshot = "";
   let thinkingSnapshot = "";
   let usageSnapshot = "";
+  let sessionSnapshot = "";
   let launchMessage = "";
 
   const current = () => !disposed && !signal.aborted && isCurrent();
@@ -320,6 +345,8 @@ function createProfilePanel(context, initial, apply) {
     const ticket = revision;
     const autoSelected = isSelectedModelAuto();
     try {
+      const parsedTurns = Number.parseInt(maxTurnsInput.value, 10);
+      const maxTurnsPerSession = Number.isFinite(parsedTurns) ? Math.max(0, Math.min(1000, parsedTurns)) : 100;
       const result = await invoke("updateProfile", {
         label: nameInput.value,
         cdpUrl: cdpInput.value,
@@ -327,6 +354,7 @@ function createProfilePanel(context, initial, apply) {
         headless: modeSelect.value === "headless",
         webModel: webModelSelect.value,
         thinkingLevel: autoSelected ? "" : thinkingSelect.value,
+        maxTurnsPerSession,
       });
       if (current() && ticket === revision) apply(result);
     } catch (error) {
@@ -338,8 +366,11 @@ function createProfilePanel(context, initial, apply) {
   cdpInput.addEventListener("change", saveProfileEdits);
   browserSelect.addEventListener("change", saveProfileEdits);
   modeSelect.addEventListener("change", saveProfileEdits);
+  maxTurnsInput.addEventListener("change", saveProfileEdits);
   webModelSelect.addEventListener("change", saveProfileEdits);
   thinkingSelect.addEventListener("change", saveProfileEdits);
+
+  sessionCard.append(node("h3", "", "角色独立会话"), maxTurnsRow, sessionList, sessionHint);
 
   webModelHeading.append(node("h3", "", "Gemini 网页模型"), syncWebModelsBtn);
   webModelControls.append(webModelSelect, applyWebModelBtn);
@@ -362,6 +393,7 @@ function createProfilePanel(context, initial, apply) {
     accountLabel,
     hint,
     webModelCard,
+    sessionCard,
     usageCard,
     testCard,
     actions
@@ -440,6 +472,26 @@ function createProfilePanel(context, initial, apply) {
     webModelHint.textContent = autoSelected
       ? "自动模型不支持手动设置思考档位，将由 Gemini 根据问题自动调整。"
       : "无头模式下发消息前会自动切换到这里选中的 Gemini 网页模型与思考档位；自动模型没有思考档位。";
+  }
+
+  function renderSessions() {
+    const records = state.characterSessions || [];
+    const limit = Number(state.maxTurnsPerSession ?? 100);
+    const next = JSON.stringify({ records, limit });
+    if (sessionSnapshot === next) return;
+    sessionSnapshot = next;
+    sessionList.replaceChildren();
+    if (!records.length) {
+      sessionList.append(node("p", "detail-desc", "尚无角色会话记录，使用“角色独立会话”对话后会自动创建并记录。"));
+      return;
+    }
+    for (const rec of records) {
+      const row = node("div", "gemini-web-session-item");
+      const titleText = rec.title || `${rec.characterName || "角色"}${rec.sessionIndex || 1}`;
+      const progressText = limit > 0 ? `${rec.turnCount || 0} / ${limit} 轮` : `已聊 ${rec.turnCount || 0} 轮`;
+      row.append(node("span", "", titleText), node("strong", "", progressText));
+      sessionList.append(row);
+    }
   }
 
   function renderUsage() {
@@ -571,6 +623,7 @@ function createProfilePanel(context, initial, apply) {
     }
     testModel.disabled = !(state.models || []).length;
     renderWebModels();
+    renderSessions();
     refreshSelect(browserSelect);
     refreshSelect(modeSelect);
     refreshSelect(webModelSelect);
@@ -674,6 +727,9 @@ function createProfilePanel(context, initial, apply) {
       if (browserSelect.value === state.browser) browserSelect.value = value.browser;
       if (modeSelect.value === (state.headless ? "headless" : "visible")) {
         modeSelect.value = value.headless ? "headless" : "visible";
+      }
+      if (maxTurnsInput.value === String(state.maxTurnsPerSession ?? 100)) {
+        maxTurnsInput.value = String(value.maxTurnsPerSession ?? 100);
       }
       state = value;
       render();
