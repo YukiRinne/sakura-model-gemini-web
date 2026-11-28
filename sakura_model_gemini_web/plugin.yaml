@@ -1,0 +1,20 @@
+api: 4
+id: sakura.model.gemini_web
+name: Gemini Web
+author: Custom
+description: 通过本机浏览器 CDP 连接已登录的 Gemini 网页版，支持无头后台静默运行、多模态屏幕感知、网页模型切换与官方实时额度监控。
+version: 0.4.2
+entry: plugin:GeminiWebModelPlugin
+enabled: false
+provides:
+  - sakura.model.gemini_web
+requires:
+  - sakura.model.openai_compatible
+  - sakura.host.artifacts
+  - sakura.host.model_slots.v2
+  - sakura.host.settings
+  - sakura.host.logging
+presentation:
+  kind: provider
+  category: model
+  icon: sparkles

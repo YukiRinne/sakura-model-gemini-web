@@ -1,0 +1,846 @@
+"""Tests for the native Sakura ModelProvider plugin sakura_model_gemini_web."""
+
+from __future__ import annotations
+
+import shutil
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SAKURA_ROOT = ROOT / "Sakura"
+PLUGIN_DIR = ROOT / "sakura_model_gemini_web"
+for path in (
+    ROOT,
+    SAKURA_ROOT,
+    SAKURA_ROOT / "app" / "plugin_sdk",
+    SAKURA_ROOT / "plugins" / "builtin" / "sakura_assistant",
+):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+from app.plugins.inventory import PluginInventory
+from sakura_model import ModelError
+from sakura_model_gemini_web.cdp_driver import (
+    GeminiDriverError,
+    format_web_model_label,
+    parse_thinking_level_items,
+    parse_usage_page_text,
+    parse_web_model_items,
+    validate_loopback_cdp_url,
+)
+from sakura_model_gemini_web.plugin import GeminiWebModelPlugin
+from sakura_model_gemini_web.profiles import _normalize_models, _normalize_web_models
+from sakura_model_gemini_web.transport import (
+    MAX_IMAGES_PER_REQUEST,
+    MODEL_NEW_CHAT,
+    MODEL_REUSE_TAB,
+    build_request_payload,
+    extract_json_payload,
+)
+
+
+class _FakeDriver:
+    def __init__(self, reply: str = "OK") -> None:
+        self.reply = reply
+        self.turn_count = 0
+        self.closed = False
+        self.calls: list[dict[str, Any]] = []
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "connected": True,
+            "cdp_url": "http://127.0.0.1:9333",
+            "url": "https://gemini.google.com/app",
+            "title": "Google Gemini",
+            "logged_in": True,
+            "input_ready": True,
+            "turn_count": self.turn_count,
+            "message": "Gemini Web 已就绪。",
+        }
+
+    def fetch_usage(self, *, timeout_seconds: float = 25.0, cancel_checker: Any = None) -> dict[str, Any]:
+        if cancel_checker is not None:
+            cancel_checker()
+        return {
+            "email": "sakura.demo@gmail.com",
+            "plan": "PRO",
+            "windows": [
+                {"label": "当前用量", "usedPercent": 32.0, "resetText": "17:41"},
+                {"label": "每周限额", "usedPercent": 3.0, "resetText": "12月2日9:41"},
+            ],
+            "extraUsage": "Off",
+            "updatedAt": 1764321000,
+        }
+
+    def list_web_models(self, *, cancel_checker: Any = None) -> dict[str, Any]:
+        if cancel_checker is not None:
+            cancel_checker()
+        return {
+            "current": "Gemini Hydrogen",
+            "selectedId": "bard-mode-option-hydrogen",
+            "models": [
+                {"id": "bard-mode-option-auto", "label": "自动 · 根据需求调整回答", "selected": False, "supportsThinking": False},
+                {"id": "bard-mode-option-hydrogen", "label": "日常帮助 · Hydrogen", "selected": True, "supportsThinking": True},
+                {"id": "bard-mode-option-neon", "label": "更深入的分析 · Neon", "selected": False, "supportsThinking": True},
+            ],
+            "thinkingLevels": [
+                {"id": "low", "label": "低 · 快速、高效", "selected": True},
+                {"id": "medium", "label": "中 · 深度适中", "selected": False},
+                {"id": "high", "label": "高 · 超级详尽", "selected": False},
+            ],
+            "selectedThinkingLevel": "low",
+            "hasThinkingMenu": True,
+        }
+
+    def select_web_model(
+        self,
+        mode_id: str,
+        *,
+        thinking_level: str = "",
+        cancel_checker: Any = None,
+    ) -> dict[str, Any]:
+        if cancel_checker is not None:
+            cancel_checker()
+        return {
+            "switched": True,
+            "current": "Gemini Neon",
+            "selectedId": mode_id,
+            "label": "更深入的分析 · Neon",
+            "selectedThinkingLevel": thinking_level,
+            "thinkingLabel": "中 · 深度适中" if thinking_level == "medium" else "",
+            "models": [
+                {"id": "bard-mode-option-auto", "label": "自动 · 根据需求调整回答", "selected": False, "supportsThinking": False},
+                {"id": "bard-mode-option-hydrogen", "label": "日常帮助 · Hydrogen", "selected": False, "supportsThinking": True},
+                {"id": "bard-mode-option-neon", "label": "更深入的分析 · Neon", "selected": True, "supportsThinking": True},
+            ],
+            "thinkingLevels": [
+                {"id": "low", "label": "低 · 快速、高效", "selected": thinking_level == "low"},
+                {"id": "medium", "label": "中 · 深度适中", "selected": thinking_level == "medium"},
+                {"id": "high", "label": "高 · 超级详尽", "selected": thinking_level == "high"},
+            ],
+        }
+
+    def send_message(
+        self,
+        prompt: str,
+        *,
+        images: list[dict[str, str]] | None = None,
+        web_model: str = "",
+        thinking_level: str = "",
+        new_chat: bool = False,
+        timeout_seconds: float = 120.0,
+        cancel_checker: Any = None,
+        progress_callback: Any = None,
+    ) -> str:
+        if cancel_checker is not None:
+            cancel_checker()
+        self.calls.append(
+            {
+                "prompt": prompt,
+                "images": list(images or ()),
+                "web_model": web_model,
+                "thinking_level": thinking_level,
+                "new_chat": new_chat,
+                "timeout": timeout_seconds,
+            }
+        )
+        if progress_callback is not None:
+            half = max(1, len(self.reply) // 2)
+            progress_callback(self.reply[:half])
+            if half < len(self.reply):
+                progress_callback(self.reply[half:])
+        self.turn_count += 1
+        return self.reply
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _MockConfig:
+    def __init__(self, initial: dict[str, Any]) -> None:
+        self._data = dict(initial)
+        self._handlers: list[Any] = []
+
+    def get(self) -> dict[str, Any]:
+        return dict(self._data)
+
+    def replace(self, values: dict[str, Any]) -> str:
+        self._data = dict(values)
+        return self._notify()
+
+    def update(self, patch: dict[str, Any]) -> str:
+        self._data.update(patch)
+        return self._notify()
+
+    def _notify(self) -> str:
+        res = "applied"
+        for handler in self._handlers:
+            res = handler(dict(self._data))
+        return res
+
+    def on_change(self, handler: Any) -> None:
+        self._handlers.append(handler)
+
+
+class _MockArtifacts:
+    def __init__(self, tmp_path: Path) -> None:
+        self._root = tmp_path / "artifacts"
+        self._root.mkdir(parents=True, exist_ok=True)
+        self._items: dict[str, dict[str, Any]] = {}
+
+    def allocate(self, descriptor: dict[str, Any]) -> dict[str, Any]:
+        aid = f"art-{len(self._items) + 1}"
+        path = self._root / f"{aid}{descriptor.get('suffix', '.bin')}"
+        self._items[aid] = {"path": path, "mediaType": descriptor["mediaType"]}
+        return {"artifactId": aid, "path": str(path)}
+
+    def commit(self, artifact_id: str) -> dict[str, Any]:
+        item = self._items[artifact_id]
+        return {
+            "artifactId": artifact_id,
+            "mediaType": item["mediaType"],
+            "byteLength": item["path"].stat().st_size,
+        }
+
+    def deliver(self, artifact_id: str, target: dict[str, Any], operation_id: str) -> dict[str, Any]:
+        return {"artifactId": artifact_id, "target": target, "operationId": operation_id}
+
+    def release(self, artifact_id: str) -> dict[str, Any]:
+        return {"released": self._items.pop(artifact_id, None) is not None}
+
+    def release_delivered(self, _artifact_id: str, _operation_id: str) -> dict[str, Any]:
+        return {"released": True}
+
+    def release_received(self, _artifact_id: str) -> dict[str, Any]:
+        return {"released": True}
+
+
+class _MockContext:
+    def __init__(self, tmp_path: Path) -> None:
+        self.plugin_id = "sakura.model.gemini_web"
+        self.caller_id = "sakura.assistant"
+        self.caller_scope = "scope-1"
+        self._data_root = tmp_path / "data"
+        self._data_root.mkdir(parents=True, exist_ok=True)
+        self.config = _MockConfig({"timeout_seconds": 60})
+        self.artifacts = _MockArtifacts(tmp_path)
+        self.settings_registrations: list[dict[str, Any]] = []
+        self.placements: list[dict[str, Any]] = []
+        self.providers: list[dict[str, Any]] = []
+        self.provided: dict[str, tuple[Any, tuple[str, ...]]] = {}
+        self.effects: list[Any] = []
+        self.events: dict[str, list[Any]] = {}
+        self.logs: list[tuple[str, str]] = []
+
+        ctx = self
+
+        class _Logger:
+            def info(self, msg: str, *, fields=None) -> bool:
+                ctx.logs.append(("info", msg))
+                return True
+
+            def warning(self, msg: str, *, fields=None) -> bool:
+                ctx.logs.append(("warning", msg))
+                return True
+
+            def error(self, msg: str, *, fields=None) -> bool:
+                ctx.logs.append(("error", msg))
+                return True
+
+        class _Settings:
+            def register(self, descriptor, *, load=None, save=None, actions=None) -> None:
+                ctx.settings_registrations.append(
+                    {
+                        "descriptor": descriptor,
+                        "load": load,
+                        "save": save,
+                        "actions": dict(actions or {}),
+                    }
+                )
+
+            def place(self, section_id: str, *, page_id: str, order: int = 100) -> None:
+                ctx.placements.append({"sectionId": section_id, "pageId": page_id, "order": order})
+
+        class _ModelSlots:
+            def register_provider(self, descriptor: dict[str, Any], *, catalog: Any) -> None:
+                ctx.providers.append({"descriptor": descriptor, "catalog": catalog})
+
+        self._logger = _Logger()
+        self._settings = _Settings()
+        self._model_slots = _ModelSlots()
+
+    def data_path(self, relative: str) -> Path:
+        return self._data_root / relative
+
+    def exception_diagnostics(self, error: BaseException, *, secrets=()) -> dict[str, Any]:
+        return {"diagnostic": str(error), "reason_code": getattr(error, "code", "ERROR")}
+
+    def get(self, key: str) -> Any:
+        return {
+            "sakura.host.artifacts": self.artifacts,
+            "sakura.host.model_slots.v2": self._model_slots,
+            "sakura.host.settings": self._settings,
+            "sakura.host.logging": self._logger,
+        }[key]
+
+    def provide(self, key: str, service: Any, *, exports=()) -> None:
+        self.provided[key] = (service, tuple(exports))
+
+    def on(self, event_name: str, handler: Any) -> None:
+        self.events.setdefault(event_name, []).append(handler)
+
+    def effect(self, cleanup: Any) -> None:
+        self.effects.append(cleanup)
+
+
+def test_gemini_web_plugin_manifest_passes_sakura_inventory(tmp_path: Path) -> None:
+    target = tmp_path / "plugins" / "user" / "sakura_model_gemini_web"
+    target.parent.mkdir(parents=True)
+    shutil.copytree(PLUGIN_DIR, target)
+
+    snapshot = PluginInventory(tmp_path).scan()
+    assert len(snapshot.records) == 1
+    record = snapshot.records[0]
+    assert record.plugin_id == "sakura.model.gemini_web"
+    assert record.runtime_eligible is True
+    assert record.reason_code == "READY"
+    assert record.provides == ("sakura.model.gemini_web",)
+    assert "sakura.model.openai_compatible" in record.requires
+    assert record.presentation_kind == "provider"
+    assert record.presentation_category == "model"
+    assert record.presentation_icon == "sparkles"
+
+
+def test_model_provider_lifecycle_streaming_and_profile_actions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allowed_action_keys = {"values", "message", "applicationState"}
+
+    def assert_valid_action_result(res: Any) -> dict[str, Any]:
+        assert isinstance(res, dict)
+        assert set(res.keys()) <= allowed_action_keys
+        if "message" in res:
+            assert isinstance(res["message"], str) and len(res["message"]) <= 240
+        return res
+
+    ctx = _MockContext(tmp_path)
+    plugin = GeminiWebModelPlugin()
+    plugin.setup(ctx)
+    try:
+        assert "sakura.model.gemini_web" in ctx.provided
+        assert ctx.placements == [{"sectionId": "account", "pageId": "host:providers", "order": 25}]
+        reg = ctx.settings_registrations[0]
+        declared_actions = {a["actionId"] for a in reg["descriptor"]["actions"]}
+        assert declared_actions == set(reg["actions"].keys())
+
+        added = assert_valid_action_result(reg["actions"]["add"]({"operationRequest": {"createdAt": 123456}}))
+        profiles = added["values"]["profiles"]
+        assert len(profiles) == 1
+        pid = profiles[0]["profileId"]
+
+        import sakura_model_gemini_web.profiles as profiles_mod
+
+        launch_calls: list[dict[str, Any]] = []
+
+        def fake_launch(
+            cdp_url: str,
+            profile_dir: Path,
+            browser: str = "auto",
+            headless: bool = False,
+            restart_if_running: bool = False,
+        ) -> dict[str, Any]:
+            launch_calls.append(
+                {
+                    "cdp_url": cdp_url,
+                    "browser": browser,
+                    "headless": headless,
+                    "restart_if_running": restart_if_running,
+                }
+            )
+            return {
+                "launched": True,
+                "alreadyRunning": False,
+                "headless": headless,
+                "cdpUrl": cdp_url,
+                "message": "已在后台静默启动无头浏览器。" if headless else "已打开可见浏览器窗口。",
+            }
+
+        monkeypatch.setattr(profiles_mod, "launch_local_browser", fake_launch)
+        launched = assert_valid_action_result(
+            reg["actions"]["launchBrowser"](
+                {
+                    "operationRequest": {
+                        "profileId": pid,
+                        "cdpUrl": "http://127.0.0.1:9333",
+                        "browser": "auto",
+                        "mode": "visible",
+                    }
+                }
+            )
+        )
+        assert "可见浏览器" in launched["message"]
+        assert launch_calls[-1]["headless"] is False
+
+        launched_headless = assert_valid_action_result(
+            reg["actions"]["launchBrowser"](
+                {
+                    "operationRequest": {
+                        "profileId": pid,
+                        "cdpUrl": "http://127.0.0.1:9333",
+                        "browser": "auto",
+                        "mode": "headless",
+                    }
+                }
+            )
+        )
+        assert "无头浏览器" in launched_headless["message"]
+        assert launch_calls[-1]["headless"] is True
+        assert launch_calls[-1]["restart_if_running"] is True
+        assert launched_headless["values"]["profiles"][0]["headless"] is True
+
+        catalog = plugin.catalog()
+        assert catalog[0]["profileId"] == pid
+        assert [m["modelId"] for m in catalog[0]["models"]] == [MODEL_NEW_CHAT, MODEL_REUSE_TAB]
+
+        desc = plugin.describe(pid, MODEL_NEW_CHAT)
+        assert desc["contextWindowTokens"] == 128000
+        assert desc["inputModalities"] == ["text", "image"]
+        assert desc["supportsTools"] is False
+
+        # Reject non-loopback CDP addresses.
+        with pytest.raises(ModelError, match="本机回环地址"):
+            reg["actions"]["updateProfile"](
+                {"operationRequest": {"profileId": pid, "label": "X", "cdpUrl": "http://192.168.1.50:9333"}}
+            )
+
+        fake_driver = _FakeDriver(
+            '好的，给你 JSON：\n```json\n{"segments":[{"ja":"おかえりなさい！","zh":"欢迎回来！","tone":"开心","control":{"version":1,"resourceId":"main","payload":{"key":"smile"}}}]}\n```'
+        )
+        plugin.profiles.drivers[pid] = ("http://127.0.0.1:9333", fake_driver)  # type: ignore[assignment]
+
+        # Run async begin -> poll -> result -> release through real ModelProvider.
+        op_id = "op-test-1"
+        plugin.begin(
+            {
+                "operationId": op_id,
+                "profileId": pid,
+                "modelId": MODEL_NEW_CHAT,
+                "request": {
+                    "messages": [{"role": "user", "content": "我回来了"}],
+                    "responseFormat": {"type": "json_schema"},
+                    "stream": True,
+                },
+            }
+        )
+        seq = 0
+        deltas: list[str] = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            polled = plugin.poll(op_id, seq, 250)
+            seq = polled["sequence"]
+            for event in polled["progress"]:
+                if event.get("type") == "text_delta":
+                    deltas.append(event["text"])
+            if polled["state"] != "running":
+                assert polled["state"] == "completed"
+                break
+        res = plugin.result(op_id)
+        plugin.release(op_id)
+
+        import json
+
+        content = res["response"]["message"]["content"]
+        assert "".join(deltas) == fake_driver.reply
+        parsed = json.loads(content)
+        assert isinstance(parsed["segments"], list) and len(parsed["segments"]) == 1
+        segment = parsed["segments"][0]
+        assert segment["ja"] == "おかえりなさい！"
+        assert segment["zh"] == "欢迎回来！"
+        assert segment["tone"] == "开心"
+        assert segment["control"] == {
+            "version": 1,
+            "resourceId": "main",
+            "payload": {"key": "smile"},
+        }
+        assert fake_driver.calls[-1]["new_chat"] is True
+
+        # Check async settings probe actions (check_status & test_connection).
+        fake_driver.reply = "OK"
+        reg["actions"]["start"](
+            {"operationRequest": {"profileId": pid, "operation": "check_status", "requestId": "req-check"}}
+        )
+        for _ in range(50):
+            st = reg["actions"]["status"]({})["values"]["profiles"][0]["operationResult"]
+            if st.get("state") in {"completed", "failed"}:
+                break
+            time.sleep(0.02)
+        assert st["state"] == "completed"
+
+        reg["actions"]["start"](
+            {
+                "operationRequest": {
+                    "profileId": pid,
+                    "operation": "test_connection",
+                    "modelId": MODEL_REUSE_TAB,
+                    "requestId": "req-conn",
+                }
+            }
+        )
+        for _ in range(50):
+            st2 = reg["actions"]["status"]({})["values"]["profiles"][0]["operationResult"]
+            if st2.get("state") in {"completed", "failed"}:
+                break
+            time.sleep(0.02)
+        assert st2["state"] == "completed"
+        assert st2["reply"] == "OK"
+        assert fake_driver.calls[-1]["new_chat"] is False
+
+        # Check official usage fetch action.
+        assert_valid_action_result(
+            reg["actions"]["start"](
+                {"operationRequest": {"profileId": pid, "operation": "usage", "requestId": "req-usage"}}
+            )
+        )
+        usage_profile = None
+        for _ in range(50):
+            usage_profile = assert_valid_action_result(reg["actions"]["status"]({}))["values"]["profiles"][0]
+            if usage_profile["operationResult"].get("state") in {"completed", "failed"}:
+                break
+            time.sleep(0.02)
+        assert usage_profile is not None
+        assert usage_profile["operationResult"]["state"] == "completed"
+        assert usage_profile["usage"]["email"] == "sakura.demo@gmail.com"
+        assert usage_profile["usage"]["plan"] == "PRO"
+        assert len(usage_profile["usage"]["windows"]) == 2
+        assert usage_profile["usage"]["windows"][0]["usedPercent"] == 32.0
+        assert usage_profile["usage"]["windows"][0]["resetText"] == "17:41"
+
+        # Check web model sync & live switch actions.
+        assert_valid_action_result(
+            reg["actions"]["start"](
+                {"operationRequest": {"profileId": pid, "operation": "sync_web_models", "requestId": "req-wm"}}
+            )
+        )
+        wm_profile = None
+        for _ in range(50):
+            wm_profile = assert_valid_action_result(reg["actions"]["status"]({}))["values"]["profiles"][0]
+            if wm_profile["operationResult"].get("state") in {"completed", "failed"}:
+                break
+            time.sleep(0.02)
+        assert wm_profile is not None
+        assert wm_profile["operationResult"]["state"] == "completed"
+        assert len(wm_profile["webModels"]) == 3
+
+        assert_valid_action_result(
+            reg["actions"]["start"](
+                {
+                    "operationRequest": {
+                        "profileId": pid,
+                        "operation": "switch_web_model",
+                        "webModel": "bard-mode-option-neon",
+                        "thinkingLevel": "medium",
+                        "requestId": "req-switch",
+                    }
+                }
+            )
+        )
+        sw_profile = None
+        for _ in range(50):
+            sw_profile = assert_valid_action_result(reg["actions"]["status"]({}))["values"]["profiles"][0]
+            if sw_profile["operationResult"].get("state") in {"completed", "failed"}:
+                break
+            time.sleep(0.02)
+        assert sw_profile is not None
+        assert sw_profile["operationResult"]["state"] == "completed"
+        assert sw_profile["webModel"] == "bard-mode-option-neon"
+        assert sw_profile["thinkingLevel"] == "medium"
+        resolved = plugin.profiles.resolve(pid, MODEL_NEW_CHAT)
+        assert resolved["webModel"] == "bard-mode-option-neon"
+        assert resolved["thinkingLevel"] == "medium"
+
+        # Removing profile closes driver cleanly.
+        reg["actions"]["remove"]({"operationRequest": {"profileId": pid}})
+        assert fake_driver.closed is True
+    finally:
+        for cleanup in reversed(ctx.effects):
+            cleanup()
+
+
+def test_loopback_validation_and_json_extraction() -> None:
+    url, host, port = validate_loopback_cdp_url("http://localhost:9333/")
+    assert (url, host, port) == ("http://localhost:9333", "localhost", 9333)
+    with pytest.raises(GeminiDriverError):
+        validate_loopback_cdp_url("http://10.0.0.1:9333")
+
+    wrapped = 'Here is the JSON:\n{"segments":[{"ja":"はい","zh":"好的"}]}\nHope that helps!'
+    assert extract_json_payload(wrapped) == '{"segments":[{"ja":"はい","zh":"好的"}]}'
+
+    # Regression: unescaped quote inside visual_observation.visible_texts must NOT cause
+    # extract_json_payload to slice out an inner segment object and drop the outer "segments" key.
+    malformed_outer = (
+        '{"segments":[{"ja":"見えた","zh":"看到了","tone":"惊讶"}],'
+        '"visual_observation":{"summary":"screenshot","visible_texts":["pe":","trol"],"confidence":0.95}}'
+    )
+    extracted_outer = extract_json_payload(malformed_outer)
+    assert extracted_outer == malformed_outer
+    assert extracted_outer.startswith('{"segments":')
+
+    # Prose wrapping a malformed outer JSON must also keep the full outer object.
+    wrapped_malformed = f"说明如下：\n```json\n{malformed_outer}\n```\n完成。"
+    assert extract_json_payload(wrapped_malformed) == malformed_outer
+
+
+def test_parse_gemini_official_usage_page_multilingual() -> None:
+    zh_body = """
+用量限额
+PRO
+
+方案的用量限额决定你在一段时间内可享受的 Gemini 用量。高级模型和功能可能会消耗更多额度。了解详情
+
+刚刚更新
+
+当前用量
+info
+已使用 32%
+重置时间：17:41
+每周限额
+重置时间：12月2日9:41
+已使用 3%
+使用 AI Ultra，用量限额是原来的 5 倍
+SGD 139.99/月
+升级
+用量设置
+额外用量
+Off
+arrow_forward_ios
+"""
+    zh = parse_usage_page_text(
+        zh_body,
+        account_label="Google 账号： Test User (user@gmail.com), Google One 会员",
+        updated_at=1764321000,
+    )
+    assert zh["email"] == "user@gmail.com"
+    assert zh["plan"] == "PRO"
+    assert zh["extraUsage"] == "Off"
+    assert zh["updatedAt"] == 1764321000
+    assert zh["windows"] == [
+        {"label": "当前用量", "usedPercent": 32.0, "resetText": "17:41"},
+        {"label": "每周限额", "usedPercent": 3.0, "resetText": "12月2日9:41"},
+    ]
+
+    en_body = """
+Usage limits
+AI Pro
+Updated just now
+Current usage
+41.5% used
+Resets at 5:41 PM
+Weekly limit
+Resets Dec 2, 9:41 AM
+12% used
+Usage settings
+Extra usage
+On
+"""
+    en = parse_usage_page_text(en_body, updated_at=1764321000)
+    assert en["plan"] == "PRO"
+    assert en["extraUsage"] == "On"
+    assert en["windows"] == [
+        {"label": "当前用量", "usedPercent": 41.5, "resetText": "5:41 PM"},
+        {"label": "每周限额", "usedPercent": 12.0, "resetText": "Dec 2, 9:41 AM"},
+    ]
+
+
+def test_parse_gemini_web_model_items_filters_upsell_and_formats_labels() -> None:
+    assert format_web_model_label("日常帮助\n4\nHydrogen") == "日常帮助 · Hydrogen"
+    items = parse_web_model_items(
+        [
+            {"id": "bard-mode-option-auto", "testid": "bard-mode-option-auto", "rawText": "自动\n根据需求调整回答", "selected": False},
+            {"id": "bard-mode-option-h", "testid": "bard-mode-option-h", "rawText": "日常帮助\n4\nHydrogen", "selected": True},
+            {
+                "id": "bard-mode-option-upsell_MODE_CATEGORY_ULTRA",
+                "testid": "bard-mode-option-upsell_MODE_CATEGORY_ULTRA",
+                "rawText": "代码和复杂工作\n4\nCarbon",
+                "selected": False,
+            },
+        ]
+    )
+    assert items == [
+        {"id": "bard-mode-option-auto", "label": "自动 · 根据需求调整回答", "selected": False, "supportsThinking": False},
+        {"id": "bard-mode-option-h", "label": "日常帮助 · Hydrogen", "selected": True, "supportsThinking": True},
+    ]
+
+    levels = parse_thinking_level_items(
+        [
+            {"rawText": "低\n快速、高效", "selected": True},
+            {"rawText": "中\n深度适中", "selected": False},
+            {"rawText": "高\n超级详尽", "selected": False},
+        ]
+    )
+    assert levels == [
+        {"id": "low", "label": "低 · 快速、高效", "selected": True},
+        {"id": "medium", "label": "中 · 深度适中", "selected": False},
+        {"id": "high", "label": "高 · 超级详尽", "selected": False},
+    ]
+
+    # Legacy v0.4.0 cached webModels containing 低/中/高 must be cleaned automatically.
+    cleaned = _normalize_web_models(
+        [
+            {"id": "bard-mode-option-auto", "label": "自动 · 根据需求调整回答", "selected": False},
+            {"id": "bard-mode-option-h", "label": "日常帮助 · 4 Hydrogen", "selected": True},
+            {"id": "低 快速、高效", "label": "低 快速、高效", "selected": True},
+            {"id": "中 深度适中", "label": "中 深度适中", "selected": False},
+        ]
+    )
+    assert [m["id"] for m in cleaned] == ["bard-mode-option-auto", "bard-mode-option-h"]
+    assert cleaned[0]["supportsThinking"] is False
+    assert cleaned[1]["supportsThinking"] is True
+
+
+def test_usage_auto_refresh_periodic_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sakura_model_gemini_web.profiles as profiles_mod
+
+    monkeypatch.setattr(profiles_mod, "USAGE_AUTO_REFRESH_INTERVAL_SECONDS", 0.04)
+    port_state = {"open": False}
+    monkeypatch.setattr(profiles_mod, "_port_open", lambda _host, _port, timeout=0.3: port_state["open"])
+
+    fetch_count = {"n": 0}
+
+    class _CountingDriver(_FakeDriver):
+        def fetch_usage(self, *, timeout_seconds: float = 25.0, cancel_checker: Any = None) -> dict[str, Any]:
+            if cancel_checker is not None:
+                cancel_checker()
+            fetch_count["n"] += 1
+            return {
+                "email": "auto@gmail.com",
+                "plan": "PRO",
+                "windows": [{"label": "当前用量", "usedPercent": float(10 + fetch_count["n"]), "resetText": "18:00"}],
+                "extraUsage": "Off",
+                "updatedAt": int(time.time()) - 10,
+            }
+
+    ctx = _MockContext(tmp_path)
+    plugin = GeminiWebModelPlugin()
+    plugin.setup(ctx)
+    try:
+        reg = ctx.settings_registrations[0]
+        pid = reg["actions"]["add"]({"operationRequest": {"createdAt": 1}})["values"]["profiles"][0]["profileId"]
+        driver = _CountingDriver()
+        plugin.profiles.drivers[pid] = ("http://127.0.0.1:9333", driver)  # type: ignore[assignment]
+
+        # When CDP port is closed, periodic refresher skips without calling fetch_usage.
+        time.sleep(0.12)
+        assert fetch_count["n"] == 0
+
+        # Once CDP port is open, periodic refresher updates usage automatically.
+        port_state["open"] = True
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and fetch_count["n"] < 2:
+            time.sleep(0.03)
+        assert fetch_count["n"] >= 2
+        profile = reg["actions"]["status"]({})["values"]["profiles"][0]
+        assert profile["usage"]["email"] == "auto@gmail.com"
+        assert profile["usage"]["windows"][0]["usedPercent"] >= 11.0
+    finally:
+        for cleanup in reversed(ctx.effects):
+            cleanup()
+
+
+def test_multimodal_screen_awareness_payload_and_legacy_model_upgrade(tmp_path: Path) -> None:
+    # Existing v0.1.0 profiles saved with ["text"] must auto-upgrade to ["text", "image"].
+    upgraded = _normalize_models(
+        [{"modelId": MODEL_NEW_CHAT, "label": "old", "inputModalities": ["text"], "supportsTools": False}]
+    )
+    assert upgraded[0]["inputModalities"] == ["text", "image"]
+
+    sample_jpg = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgc="
+    sample_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK1kAAAAASUVORK5CYII="
+    schema = {
+        "type": "object",
+        "required": ["segments", "visual_observation"],
+        "properties": {
+            "segments": {"type": "array"},
+            "visual_observation": {"type": "object", "properties": {"summary": {"type": "string"}}},
+        },
+    }
+    prompt, images = build_request_payload(
+        [
+            {"role": "system", "content": "你是桌面宠物"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "看看我屏幕上的内容"},
+                    {"type": "image", "dataUrl": sample_jpg, "detail": "high"},
+                    {"type": "image_url", "image_url": {"url": sample_png, "detail": "high"}},
+                ],
+            },
+        ],
+        include_history=True,
+        response_format={"type": "json_schema", "json_schema": {"name": "sakura_reply", "schema": schema}},
+    )
+    assert len(images) == 2
+    assert images[0]["name"] == "screen_1.jpg" and images[0]["mime"] == "image/jpeg"
+    assert images[1]["name"] == "screen_2.png" and images[1]["mime"] == "image/png"
+    assert "[附带图片 #1]" in prompt and "[附带图片 #2]" in prompt
+    assert "visual_observation" in prompt
+
+    # Cap at MAX_IMAGES_PER_REQUEST (10) keeping the most recent screenshots.
+    many_parts = [{"type": "image", "dataUrl": sample_jpg} for _ in range(14)]
+    _prompt_many, capped_images = build_request_payload(
+        [{"role": "user", "content": many_parts}],
+        include_history=True,
+    )
+    assert len(capped_images) == MAX_IMAGES_PER_REQUEST
+    assert capped_images[0]["name"] == "screen_1.jpg"
+    assert capped_images[-1]["name"] == f"screen_{MAX_IMAGES_PER_REQUEST}.jpg"
+
+    # End-to-end ModelProvider path forwards extracted images and returns visual_observation JSON.
+    ctx = _MockContext(tmp_path)
+    plugin = GeminiWebModelPlugin()
+    plugin.setup(ctx)
+    try:
+        reg = ctx.settings_registrations[0]
+        pid = reg["actions"]["add"]({"operationRequest": {"createdAt": 1}})["values"]["profiles"][0]["profileId"]
+        fake_driver = _FakeDriver(
+            '{"segments":[{"ja":"コード書いてるね！","zh":"你在写代码呢！","tone":"开心"}],"visual_observation":{"summary":"VS Code editor","visible_texts":["main.py"],"uncertain_texts":[],"notable_elements":["code"],"confidence":0.9,"sensitive_redacted":false}}'
+        )
+        plugin.profiles.drivers[pid] = ("http://127.0.0.1:9333", fake_driver)  # type: ignore[assignment]
+        op_id = "op-vision-1"
+        plugin.begin(
+            {
+                "operationId": op_id,
+                "profileId": pid,
+                "modelId": MODEL_NEW_CHAT,
+                "request": {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "主动观察屏幕"},
+                                {"type": "image", "dataUrl": sample_png, "detail": "high"},
+                            ],
+                        }
+                    ],
+                    "responseFormat": {"type": "json_schema", "json_schema": {"name": "sakura_reply", "schema": schema}},
+                },
+            }
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            polled = plugin.poll(op_id, 0, 250)
+            if polled["state"] != "running":
+                assert polled["state"] == "completed"
+                break
+        res = plugin.result(op_id)
+        plugin.release(op_id)
+        assert len(fake_driver.calls[-1]["images"]) == 1
+        assert res["response"]["diagnostics"]["imageCount"] == 1
+        assert "visual_observation" in res["response"]["message"]["content"]
+    finally:
+        for cleanup in reversed(ctx.effects):
+            cleanup()

@@ -1,0 +1,28 @@
+# Upstream reference repo (not part of this plugin repository)
+Sakura/
+
+# Local browser profiles / runtime data (never commit)
+browser_profiles/
+*BrowserProfile*/
+*.sqlite
+*.db
+
+# Python & test caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Secrets & local environment
+.env
+.env.*
+*.pem
+*.key
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
