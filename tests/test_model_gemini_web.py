@@ -40,6 +40,8 @@ from sakura_model_gemini_web.transport import (
     MODEL_NEW_CHAT,
     MODEL_REUSE_TAB,
     build_request_payload,
+    compute_persona_key,
+    execute as execute_transport,
     extract_json_payload,
 )
 
@@ -749,6 +751,95 @@ def test_usage_auto_refresh_periodic_loop(tmp_path: Path, monkeypatch: pytest.Mo
     finally:
         for cleanup in reversed(ctx.effects):
             cleanup()
+
+
+def test_reuse_tab_character_switch_and_blank_new_session_injection() -> None:
+    class _StatefulReuseDriver:
+        def __init__(self, initial_page_responses: int = 0) -> None:
+            self.page_responses = initial_page_responses
+            self.turn_count = 0
+            self.active_persona_key = ""
+            self.calls: list[dict[str, Any]] = []
+
+        def inspect_reuse_session(self, persona_key: str, *, cancel_checker: Any = None) -> tuple[bool, bool]:
+            if cancel_checker is not None:
+                cancel_checker()
+            persona_changed = bool(
+                persona_key and self.active_persona_key and persona_key != self.active_persona_key
+            )
+            if persona_changed:
+                return True, True
+            if self.turn_count == 0 or (persona_key and not self.active_persona_key):
+                return (self.page_responses > 0), True
+            if self.page_responses == 0:
+                return False, True
+            return False, False
+
+        def send_message(
+            self,
+            prompt: str,
+            *,
+            persona_key: str = "",
+            new_chat: bool = False,
+            **_kwargs: Any,
+        ) -> str:
+            if new_chat:
+                self.page_responses = 0
+                self.turn_count = 0
+                self.active_persona_key = ""
+            self.calls.append({"prompt": prompt, "new_chat": new_chat, "persona_key": persona_key})
+            self.page_responses += 1
+            if persona_key:
+                self.active_persona_key = persona_key
+                self.turn_count += 1
+            return "OK"
+
+    # Stable persona key ignores ISO timestamps.
+    k1 = compute_persona_key([{"role": "system", "content": "你是角色A 当前时间 2026-11-29T01:50:00+08:00"}])
+    k1_later = compute_persona_key([{"role": "system", "content": "你是角色A 当前时间 2026-11-29T02:10:00+08:00"}])
+    k2 = compute_persona_key([{"role": "system", "content": "你是角色B（Ciallo）"}])
+    assert k1 == k1_later and k1 != k2
+
+    settings = {"model": MODEL_REUSE_TAB, "timeout_seconds": 60}
+    char_a_msgs = [
+        {"role": "system", "content": "你是角色A"},
+        {"role": "assistant", "content": "角色A开场白"},
+        {"role": "user", "content": "你好A"},
+    ]
+    char_b_msgs = [
+        {"role": "system", "content": "你是角色B（Ciallo）"},
+        {"role": "assistant", "content": "Ciallo开场白"},
+        {"role": "user", "content": "ciallo"},
+    ]
+
+    # Case 1: Startup with leftover old chat on browser tab -> must open clean new chat & inject Character A.
+    driver = _StatefulReuseDriver(initial_page_responses=5)
+    execute_transport(driver, settings, {"messages": char_a_msgs}, cancel_checker=lambda: None, progress=None)
+    assert driver.calls[-1]["new_chat"] is True
+    assert "[System]\n你是角色A" in driver.calls[-1]["prompt"]
+
+    # Case 2: Second turn with same Character A -> reuse tab, send only trailing user turn.
+    execute_transport(
+        driver,
+        settings,
+        {"messages": [*char_a_msgs, {"role": "assistant", "content": "A回复"}, {"role": "user", "content": "继续聊"}]},
+        cancel_checker=lambda: None,
+        progress=None,
+    )
+    assert driver.calls[-1]["new_chat"] is False
+    assert "[System]" not in driver.calls[-1]["prompt"]
+    assert "继续聊" in driver.calls[-1]["prompt"]
+
+    # Case 3: Switch to Character B -> must open NEW chat (not inside A's chat!) and inject Character B!
+    execute_transport(driver, settings, {"messages": char_b_msgs}, cancel_checker=lambda: None, progress=None)
+    assert driver.calls[-1]["new_chat"] is True
+    assert "[System]\n你是角色B（Ciallo）" in driver.calls[-1]["prompt"]
+
+    # Case 4: Browser restarted / blank new chat opened -> must re-inject Character B instead of bare "ciallo"!
+    driver.page_responses = 0
+    execute_transport(driver, settings, {"messages": char_b_msgs}, cancel_checker=lambda: None, progress=None)
+    assert driver.calls[-1]["new_chat"] is False
+    assert "[System]\n你是角色B（Ciallo）" in driver.calls[-1]["prompt"]
 
 
 def test_multimodal_screen_awareness_payload_and_legacy_model_upgrade(tmp_path: Path) -> None:

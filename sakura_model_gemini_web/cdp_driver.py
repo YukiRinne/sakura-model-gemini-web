@@ -708,6 +708,7 @@ class GeminiWebCDPDriver:
         self._launched_headless = False
         self._active_web_model_id = ""
         self._active_thinking_level = ""
+        self._active_persona_key = ""
         self._worker = _BrowserWorker()
         self._busy_lock = threading.Lock()
         self._playwright: Any = None
@@ -742,6 +743,8 @@ class GeminiWebCDPDriver:
             self._page = None
             self._active_web_model_id = ""
             self._active_thinking_level = ""
+            self._active_persona_key = ""
+            self._turn_count = 0
             if self._browser is not None:
                 try:
                     self._browser.close()
@@ -759,6 +762,8 @@ class GeminiWebCDPDriver:
             self._page = None
             self._active_web_model_id = ""
             self._active_thinking_level = ""
+            self._active_persona_key = ""
+            self._turn_count = 0
             if self._browser is not None:
                 if self._launched_headless:
                     try:
@@ -830,6 +835,46 @@ class GeminiWebCDPDriver:
                 )
             )
 
+    def inspect_reuse_session(
+        self,
+        persona_key: str,
+        *,
+        cancel_checker: Callable[[], None] | None = None,
+    ) -> tuple[bool, bool]:
+        """Decide (open_new_chat, include_history) for reuse-tab mode.
+
+        Ensures:
+        - Switching character cards (persona_key changed) opens a clean new Gemini chat
+          and injects the new character card instead of writing into the old character's chat.
+        - Restarting Sakura/browser or landing on a blank new chat always injects the full
+          character card + history instead of sending a bare user message.
+        - Reconnecting to an old leftover browser chat on startup opens a fresh chat so a new
+          character card never mixes into an old conversation.
+        """
+        with self._busy_lock:
+            if cancel_checker is not None:
+                cancel_checker()
+            return self._worker.submit(
+                lambda: self._inspect_reuse_session_impl(str(persona_key or ""))
+            )
+
+    def _inspect_reuse_session_impl(self, persona_key: str) -> tuple[bool, bool]:
+        page = self._ensure_page(navigate_new_chat=False)
+        response_count, _latest = self._snapshot_responses(page)
+        persona_changed = bool(
+            persona_key and self._active_persona_key and persona_key != self._active_persona_key
+        )
+        if persona_changed:
+            return True, True
+        if self._turn_count == 0 or (persona_key and not self._active_persona_key):
+            # If the browser tab already has messages from an earlier session before this
+            # driver initialized (e.g. leftover old character chat), start a clean new chat.
+            return (response_count > 0), True
+        if response_count == 0:
+            # User or browser restart landed on a blank new chat; re-inject character card.
+            return False, True
+        return False, False
+
     def send_message(
         self,
         prompt: str,
@@ -837,6 +882,7 @@ class GeminiWebCDPDriver:
         images: list[dict[str, str]] | None = None,
         web_model: str = "",
         thinking_level: str = "",
+        persona_key: str = "",
         new_chat: bool = False,
         timeout_seconds: float = 120.0,
         cancel_checker: Callable[[], None] | None = None,
@@ -866,6 +912,7 @@ class GeminiWebCDPDriver:
                     images=clean_images,
                     web_model=str(web_model or "").strip(),
                     thinking_level=str(thinking_level or "").strip(),
+                    persona_key=str(persona_key or "").strip(),
                     new_chat=bool(new_chat),
                     timeout_seconds=max(5.0, float(timeout_seconds)),
                     cancel_checker=cancel_checker,
@@ -883,6 +930,9 @@ class GeminiWebCDPDriver:
             self._browser = None
             self._page = None
             self._active_web_model_id = ""
+            self._active_thinking_level = ""
+            self._active_persona_key = ""
+            self._turn_count = 0
         from playwright.sync_api import sync_playwright
 
         if self._playwright is None:
@@ -1502,6 +1552,7 @@ class GeminiWebCDPDriver:
         images: list[dict[str, str]],
         web_model: str,
         thinking_level: str,
+        persona_key: str,
         new_chat: bool,
         timeout_seconds: float,
         cancel_checker: Callable[[], None] | None,
@@ -1512,6 +1563,7 @@ class GeminiWebCDPDriver:
         page = self._ensure_page(navigate_new_chat=new_chat)
         if new_chat:
             self._turn_count = 0
+            self._active_persona_key = ""
         input_box = self._find_input(page, timeout_ms=6000)
         if web_model or thinking_level:
             try:
@@ -1614,7 +1666,11 @@ class GeminiWebCDPDriver:
                 is_generating=generating,
             )
             if completed is not None:
-                self._turn_count += 1
+                if persona_key:
+                    self._active_persona_key = persona_key
+                    self._turn_count += 1
+                elif not new_chat:
+                    self._turn_count += 1
                 return completed
             time.sleep(0.25)
 

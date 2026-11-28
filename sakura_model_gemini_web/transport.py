@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping
@@ -44,6 +45,24 @@ _IMAGE_DATA_URL_RE = re.compile(
     r"^data:(image/[a-zA-Z0-9.+-]+)(?:;[a-zA-Z0-9.=+-]+)*;base64,(.+)$",
     re.DOTALL | re.IGNORECASE,
 )
+_ISO_TIMESTAMP_RE = re.compile(
+    r"20\d{2}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?"
+)
+
+
+def compute_persona_key(messages: list[Mapping[str, Any]]) -> str:
+    """Compute a stable hash of the character card system prompt (ignoring dynamic timestamps)."""
+    for item in messages:
+        if not isinstance(item, Mapping):
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        if role in {"system", "developer"}:
+            body = _flatten_content(item.get("content"))
+            if body:
+                normalized = _ISO_TIMESTAMP_RE.sub("<TS>", body)
+                normalized = re.sub(r"\s+", " ", normalized).strip()
+                return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+    return ""
 _MIME_EXTENSIONS = {
     "image/jpeg": ".jpg",
     "image/jpg": ".jpg",
@@ -345,17 +364,34 @@ def execute(
     }
     images: list[dict[str, str]] = []
 
+    persona_key = ""
     if operation == "test_connection":
         prompt = "只回复 OK 两个字母，不要附加其他内容。"
         new_chat = model != MODEL_REUSE_TAB
         json_mode = False
     else:
         messages = list(request.get("messages") or [])
-        new_chat = model != MODEL_REUSE_TAB
-        first_turn = getattr(driver, "turn_count", 0) == 0
+        persona_key = compute_persona_key(messages)
+        if model != MODEL_REUSE_TAB:
+            new_chat = True
+            include_history = True
+        else:
+            inspect_fn = getattr(driver, "inspect_reuse_session", None)
+            if callable(inspect_fn):
+                try:
+                    new_chat, include_history = inspect_fn(persona_key, cancel_checker=cancel_checker)
+                except OperationCancelled:
+                    raise
+                except GeminiDriverError as error:
+                    raise ModelError(error.code, error.message) from error
+                except Exception as error:
+                    raise ModelError("MODEL_REQUEST_FAILED", str(error)) from error
+            else:
+                new_chat = False
+                include_history = getattr(driver, "turn_count", 0) == 0
         prompt, images = build_request_payload(
             messages,
-            include_history=(new_chat or first_turn),
+            include_history=include_history,
             response_format=response_format if isinstance(response_format, Mapping) else None,
         )
         if not prompt and not images:
@@ -380,6 +416,8 @@ def execute(
         thinking_level = str(settings.get("thinkingLevel") or "").strip()
         if thinking_level:
             send_kwargs["thinking_level"] = thinking_level
+        if persona_key and callable(getattr(driver, "inspect_reuse_session", None)):
+            send_kwargs["persona_key"] = persona_key
         reply_text = driver.send_message(prompt, **send_kwargs)
     except OperationCancelled:
         raise
