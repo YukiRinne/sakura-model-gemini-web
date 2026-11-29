@@ -25,7 +25,7 @@ try:
         validate_loopback_cdp_url,
     )
     from .sessions import CharacterSessionStore, DEFAULT_MAX_TURNS_PER_SESSION
-    from .transport import DEFAULT_MODELS
+    from .transport import DEFAULT_MODELS, MODEL_NEW_CHAT
 except ImportError:
     from cdp_driver import (  # type: ignore[no-redef]
         DEFAULT_CDP_URL,
@@ -37,7 +37,7 @@ except ImportError:
         validate_loopback_cdp_url,
     )
     from sessions import CharacterSessionStore, DEFAULT_MAX_TURNS_PER_SESSION  # type: ignore[no-redef]
-    from transport import DEFAULT_MODELS  # type: ignore[no-redef]
+    from transport import DEFAULT_MODELS, MODEL_NEW_CHAT  # type: ignore[no-redef]
 
 SERVICE_KEY = "sakura.model.gemini_web"
 ALLOWED_BROWSERS = ("auto", "edge", "chrome")
@@ -72,7 +72,11 @@ def _normalize_models(raw: Any) -> list[dict[str, Any]]:
         normalized.append(
             {
                 "modelId": model_id,
-                "label": str(item.get("label") or model_id),
+                "label": str(
+                    builtin_defaults[model_id]["label"]
+                    if model_id in builtin_defaults
+                    else (item.get("label") or model_id)
+                ),
                 "contextWindowTokens": int(item.get("contextWindowTokens") or 128000),
                 "inputModalities": modalities or ["text"],
                 "supportsTools": bool(item.get("supportsTools", False)),
@@ -473,7 +477,7 @@ class GeminiWebProfiles:
                 raise ModelError(error.code, error.message) from error
             model = str(values.get("modelId") or values.get("model") or "").strip()
             if require_model and not model:
-                raise ModelError("MODEL_REFERENCE_INVALID", "请选择要测试的模型。")
+                model = MODEL_NEW_CHAT
             timeout = int(values.get("timeout_seconds", self.active.get("timeout_seconds", 120)) or 120)
             browser = str(values.get("browser", saved.get("browser", "auto")) or "auto").strip().lower()
             if browser not in ALLOWED_BROWSERS:
@@ -926,9 +930,10 @@ class GeminiWebProfiles:
                                 "inputReady": True,
                                 "message": "Gemini Web 已就绪。",
                             }
+                        deleted = bool((response.get("diagnostics") or {}).get("deleted"))
                         result = {
                             "state": "completed",
-                            "message": "模型测试成功。",
+                            "message": "模型测试成功（临时会话已自动删除）。" if deleted else "模型测试成功。",
                             "modelId": settings["model"],
                             "reply": response["message"]["content"],
                         }

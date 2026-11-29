@@ -369,7 +369,39 @@ def execute(
     session_store = settings.get("sessionStore")
     if operation == "test_connection":
         prompt = "只回复 OK 两个字母，不要附加其他内容。"
-        new_chat = model != MODEL_REUSE_TAB
+        test_fn = getattr(driver, "run_connection_test", None)
+        if callable(test_fn):
+            try:
+                test_res = test_fn(
+                    prompt,
+                    web_model=str(settings.get("webModel") or "").strip(),
+                    thinking_level=str(settings.get("thinkingLevel") or "").strip(),
+                    timeout_seconds=min(60.0, timeout_seconds),
+                    cancel_checker=cancel_checker,
+                )
+            except OperationCancelled:
+                raise
+            except GeminiDriverError as error:
+                raise ModelError(error.code, error.message) from error
+            except Exception as error:
+                raise ModelError("MODEL_REQUEST_FAILED", str(error)) from error
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": str(test_res.get("reply") or ""),
+                    "toolCalls": [],
+                    "providerData": {},
+                },
+                "usage": {},
+                "finishReason": "stop",
+                "diagnostics": {
+                    "transport": "cdp",
+                    "model": MODEL_NEW_CHAT,
+                    "sessionMode": "temporary_test",
+                    "deleted": bool(test_res.get("deleted")),
+                },
+            }
+        new_chat = True
         json_mode = False
     else:
         messages = list(request.get("messages") or [])

@@ -132,6 +132,32 @@ class _FakeDriver:
             ],
         }
 
+    def run_connection_test(
+        self,
+        prompt: str = "只回复 OK 两个字母，不要附加其他内容。",
+        *,
+        web_model: str = "",
+        thinking_level: str = "",
+        timeout_seconds: float = 60.0,
+        cancel_checker: Any = None,
+    ) -> dict[str, Any]:
+        if cancel_checker is not None:
+            cancel_checker()
+        self.calls.append(
+            {
+                "prompt": prompt,
+                "web_model": web_model,
+                "thinking_level": thinking_level,
+                "temporary_test": True,
+                "timeout": timeout_seconds,
+            }
+        )
+        return {
+            "reply": self.reply,
+            "deleted": True,
+            "conversationUrl": "https://gemini.google.com/app/testtemp01",
+        }
+
     def send_message(
         self,
         prompt: str,
@@ -513,7 +539,8 @@ def test_model_provider_lifecycle_streaming_and_profile_actions(
             time.sleep(0.02)
         assert st2["state"] == "completed"
         assert st2["reply"] == "OK"
-        assert fake_driver.calls[-1]["new_chat"] is False
+        assert "临时会话已自动删除" in st2["message"]
+        assert fake_driver.calls[-1]["temporary_test"] is True
 
         # Check official usage fetch action.
         assert_valid_action_result(

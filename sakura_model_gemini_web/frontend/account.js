@@ -246,10 +246,12 @@ function createProfilePanel(context, initial, apply) {
   const usageUpdated = node("p", "detail-desc gemini-web-usage-updated");
 
   const testCard = node("section", "gemini-web-card");
-  const testControls = node("div", "gemini-web-test-controls");
-  const testModel = node("select");
-  testModel.setAttribute("aria-label", "测试使用的模型");
-  const testHint = node("p", "detail-desc", "通过本地浏览器向 Gemini Web 发送一条测试消息，不会修改对话设置。");
+  const testHeading = node("div", "gemini-web-card-heading");
+  const testHint = node(
+    "p",
+    "detail-desc",
+    "新建一个临时 Gemini 窗口发送测试消息，测试完成后自动删除该临时会话，不会影响当前角色会话。"
+  );
 
   const actions = node("div", "detail-actions");
 
@@ -266,7 +268,6 @@ function createProfilePanel(context, initial, apply) {
   let revision = 0;
   let busy = false;
   let disposed = false;
-  let modelSnapshot = "";
   let webModelSnapshot = "";
   let thinkingSnapshot = "";
   let usageSnapshot = "";
@@ -326,7 +327,13 @@ function createProfilePanel(context, initial, apply) {
     () => pending?.operation === "usage" ? cancel() : start("usage"),
     "secondary-button compact-button"
   );
-  const testBtn = button("测试模型", () => pending?.operation === "test_connection" ? cancel() : start("test_connection", { modelId: testModel.value }));
+  const testBtn = button(
+    "测试连接",
+    () => pending?.operation === "test_connection"
+      ? cancel()
+      : start("test_connection", { modelId: "gemini-web-newchat" }),
+    "secondary-button compact-button"
+  );
   const removeBtn = button("删除模型服务", () => mutate("remove"), "danger-button");
   const copyDetailsBtn = button("复制详情", async () => {
     const ticket = revision;
@@ -379,8 +386,8 @@ function createProfilePanel(context, initial, apply) {
   usageHeading.append(node("h3", "", "账号额度"), refreshUsageBtn);
   usageCard.append(usageHeading, usageWindows, usageUpdated);
 
-  testControls.append(testModel, testBtn);
-  testCard.append(node("h3", "", "连接与模型测试"), testControls, testHint);
+  testHeading.append(node("h3", "", "连接测试"), testBtn);
+  testCard.append(testHeading, testHint);
 
   feedback.append(statusEl, replyEl, copyDetailsBtn);
   actions.append(launchVisibleBtn, launchHeadlessBtn, checkBtn, removeBtn);
@@ -402,7 +409,6 @@ function createProfilePanel(context, initial, apply) {
   enhanceSelect(modeSelect);
   enhanceSelect(webModelSelect);
   enhanceSelect(thinkingSelect);
-  enhanceSelect(testModel);
 
   const dateText = timestamp => new Date(timestamp * 1000).toLocaleString("zh-CN", {
     month: "numeric",
@@ -600,35 +606,16 @@ function createProfilePanel(context, initial, apply) {
     applyWebModelBtn.disabled = busy || Boolean(blockingOperation && blockingOperation !== "switch_web_model");
     refreshUsageBtn.textContent = pending?.operation === "usage" ? "取消刷新" : "刷新额度";
     refreshUsageBtn.disabled = busy || Boolean(blockingOperation);
-    testBtn.textContent = pending?.operation === "test_connection" ? "取消测试" : "测试模型";
-    testBtn.disabled = busy || !(state.models || []).length || Boolean(blockingOperation && blockingOperation !== "test_connection");
+    testBtn.textContent = pending?.operation === "test_connection" ? "取消测试" : "测试连接";
+    testBtn.disabled = busy || Boolean(blockingOperation && blockingOperation !== "test_connection");
     removeBtn.disabled = busy;
 
-    const nextModels = JSON.stringify(state.models || []);
-    if (modelSnapshot !== nextModels) {
-      modelSnapshot = nextModels;
-      const selected = testModel.value;
-      testModel.replaceChildren();
-      for (const model of state.models || []) {
-        const option = node("option", "", model.label || model.modelId);
-        option.value = model.modelId;
-        testModel.append(option);
-      }
-      if (!(state.models || []).length) {
-        testModel.append(node("option", "", "暂无可用模型"));
-      }
-      testModel.value = (state.models || []).some(m => m.modelId === selected)
-        ? selected
-        : (state.models?.[0]?.modelId || "");
-    }
-    testModel.disabled = !(state.models || []).length;
     renderWebModels();
     renderSessions();
     refreshSelect(browserSelect);
     refreshSelect(modeSelect);
     refreshSelect(webModelSelect);
     refreshSelect(thinkingSelect);
-    refreshSelect(testModel);
     renderUsage();
   }
 

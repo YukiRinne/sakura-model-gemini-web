@@ -867,6 +867,193 @@ class GeminiWebCDPDriver:
                 )
             )
 
+    def run_connection_test(
+        self,
+        prompt: str = "只回复 OK 两个字母，不要附加其他内容。",
+        *,
+        web_model: str = "",
+        thinking_level: str = "",
+        timeout_seconds: float = 60.0,
+        cancel_checker: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Run a connection test in a temporary tab/chat and auto-delete it afterwards."""
+        with self._busy_lock:
+            if cancel_checker is not None:
+                cancel_checker()
+            return self._worker.submit(
+                lambda: self._run_connection_test_impl(
+                    prompt,
+                    web_model=str(web_model or "").strip(),
+                    thinking_level=str(thinking_level or "").strip(),
+                    timeout_seconds=max(5.0, float(timeout_seconds)),
+                    cancel_checker=cancel_checker,
+                )
+            )
+
+    @classmethod
+    def _delete_conversation_on_page(
+        cls,
+        page: Any,
+        conv_url: str,
+        *,
+        cancel_checker: Callable[[], None] | None = None,
+    ) -> bool:
+        conv_id = extract_conversation_id(conv_url)
+        if not conv_id:
+            return False
+        cls._ensure_sidebar_open(page)
+        link_sel = f'a[href*="/app/{conv_id}"]'
+        link = page.locator(link_sel).first
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if cancel_checker is not None:
+                cancel_checker()
+            try:
+                if link.count() > 0 and link.is_visible():
+                    break
+            except Exception:
+                pass
+            time.sleep(0.25)
+        try:
+            if link.count() == 0:
+                return False
+            item_container = link.locator(
+                'xpath=ancestor::*[@data-test-id="conversation"][1]'
+            ).first
+            if item_container.count() == 0:
+                item_container = link.locator("xpath=..").first
+            item_container.hover(timeout=1500)
+            time.sleep(0.15)
+            actions_btn = item_container.locator(
+                '[data-test-id="actions-menu-button"] button, button[aria-label*="更多"], button[aria-label*="More" i]'
+            ).first
+            if actions_btn.count() == 0:
+                return False
+            actions_btn.click(force=True, timeout=2000)
+
+            delete_btn = page.locator('[data-test-id="delete-button"]').first
+            btn_deadline = time.monotonic() + 2.0
+            while time.monotonic() < btn_deadline:
+                if delete_btn.count() > 0 and delete_btn.is_visible():
+                    break
+                time.sleep(0.1)
+            if delete_btn.count() == 0:
+                page.keyboard.press("Escape")
+                return False
+            delete_btn.click(timeout=2000)
+
+            confirm_btn = page.locator(
+                '[data-test-id="confirm-button"], '
+                'mat-dialog-container button:has-text("删除"), '
+                'mat-dialog-container button:has-text("刪除"), '
+                'mat-dialog-container button:has-text("Delete"), '
+                '[role="dialog"] button:has-text("删除"), '
+                '[role="dialog"] button:has-text("Delete")'
+            ).first
+            dlg_deadline = time.monotonic() + 2.5
+            while time.monotonic() < dlg_deadline:
+                if confirm_btn.count() > 0 and confirm_btn.is_visible():
+                    break
+                time.sleep(0.1)
+            if confirm_btn.count() == 0:
+                page.keyboard.press("Escape")
+                return False
+            confirm_btn.click(timeout=2000)
+
+            gone_deadline = time.monotonic() + 3.0
+            while time.monotonic() < gone_deadline:
+                try:
+                    if page.locator(link_sel).count() == 0:
+                        return True
+                except Exception:
+                    pass
+                time.sleep(0.15)
+            return True
+        except Exception:
+            try:
+                page.keyboard.press("Escape")
+                time.sleep(0.1)
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            return False
+
+    def _run_connection_test_impl(
+        self,
+        prompt: str,
+        *,
+        web_model: str,
+        thinking_level: str,
+        timeout_seconds: float,
+        cancel_checker: Callable[[], None] | None,
+    ) -> dict[str, Any]:
+        if cancel_checker is not None:
+            cancel_checker()
+        browser = self._ensure_connected()
+        context = browser.contexts[0] if browser.contexts else browser.new_context()
+        test_page = context.new_page()
+        try:
+            test_page.goto(GEMINI_APP_URL, wait_until="domcontentloaded", timeout=30000)
+            current_url = str(getattr(test_page, "url", "") or "")
+            if _is_login_url(current_url):
+                raise GeminiDriverError(
+                    "GEMINI_LOGIN_REQUIRED",
+                    "访问 Gemini 时跳转到登录页，请先在浏览器窗口完成 Google 登录。",
+                )
+            input_box = self._find_input(test_page, timeout_ms=6000)
+            if web_model or thinking_level:
+                try:
+                    self._apply_web_model_on_page(
+                        test_page,
+                        web_model,
+                        thinking_level=thinking_level,
+                        strict=False,
+                        cancel_checker=cancel_checker,
+                    )
+                except GeminiDriverError:
+                    pass
+            baseline_count, baseline_text = self._snapshot_responses(test_page)
+            reply_text = self._submit_and_wait_on_page(
+                test_page,
+                input_box,
+                prompt,
+                images=[],
+                baseline_count=baseline_count,
+                baseline_text=baseline_text,
+                timeout_seconds=timeout_seconds,
+                cancel_checker=cancel_checker,
+                progress_callback=None,
+            )
+
+            created_url = canonical_session_url(str(getattr(test_page, "url", "") or ""))
+            if not created_url:
+                url_deadline = time.monotonic() + 3.0
+                while time.monotonic() < url_deadline:
+                    if cancel_checker is not None:
+                        cancel_checker()
+                    created_url = canonical_session_url(str(getattr(test_page, "url", "") or ""))
+                    if created_url:
+                        break
+                    time.sleep(0.2)
+
+            deleted = False
+            if created_url:
+                deleted = self._delete_conversation_on_page(
+                    test_page,
+                    created_url,
+                    cancel_checker=cancel_checker,
+                )
+            return {
+                "reply": reply_text,
+                "deleted": deleted,
+                "conversationUrl": created_url,
+            }
+        finally:
+            try:
+                test_page.close()
+            except Exception:
+                pass
+
     def prepare_character_session(
         self,
         *,
@@ -1298,7 +1485,7 @@ class GeminiWebCDPDriver:
         if self._playwright is None:
             self._playwright = sync_playwright().start()
         try:
-            self._browser = self._playwright.chromium.connect_over_cdp(self.cdp_url, timeout=3000)
+            self._browser = self._playwright.chromium.connect_over_cdp(self.cdp_url, timeout=8000)
             return self._browser
         except Exception as first_error:
             if not (self._headless_auto_launch and self._profile_dir is not None):
@@ -1905,39 +2092,19 @@ class GeminiWebCDPDriver:
             "等待 Gemini Web 上传屏幕截图超时，请稍后重试。",
         )
 
-    def _send_message_impl(
+    def _submit_and_wait_on_page(
         self,
+        page: Any,
+        input_box: Any,
         prompt: str,
         *,
         images: list[dict[str, str]],
-        web_model: str,
-        thinking_level: str,
-        persona_key: str,
-        new_chat: bool,
+        baseline_count: int,
+        baseline_text: str,
         timeout_seconds: float,
         cancel_checker: Callable[[], None] | None,
         progress_callback: Callable[[str], None] | None,
     ) -> str:
-        if cancel_checker is not None:
-            cancel_checker()
-        page = self._ensure_page(navigate_new_chat=new_chat)
-        if new_chat:
-            self._turn_count = 0
-            self._active_persona_key = ""
-        input_box = self._find_input(page, timeout_ms=6000)
-        if web_model or thinking_level:
-            try:
-                self._apply_web_model_on_page(
-                    page,
-                    web_model,
-                    thinking_level=thinking_level,
-                    strict=False,
-                    cancel_checker=cancel_checker,
-                )
-            except GeminiDriverError:
-                pass
-        baseline_count, baseline_text = self._snapshot_responses(page)
-
         try:
             input_box.click()
             input_box.evaluate(
@@ -2026,11 +2193,6 @@ class GeminiWebCDPDriver:
                 is_generating=generating,
             )
             if completed is not None:
-                if persona_key:
-                    self._active_persona_key = persona_key
-                    self._turn_count += 1
-                elif not new_chat:
-                    self._turn_count += 1
                 return completed
             time.sleep(0.25)
 
@@ -2039,3 +2201,53 @@ class GeminiWebCDPDriver:
             "GEMINI_RESPONSE_TIMEOUT",
             f"等待 Gemini Web 回复超时（{timeout_seconds:.0f}s）。",
         )
+
+    def _send_message_impl(
+        self,
+        prompt: str,
+        *,
+        images: list[dict[str, str]],
+        web_model: str,
+        thinking_level: str,
+        persona_key: str,
+        new_chat: bool,
+        timeout_seconds: float,
+        cancel_checker: Callable[[], None] | None,
+        progress_callback: Callable[[str], None] | None,
+    ) -> str:
+        if cancel_checker is not None:
+            cancel_checker()
+        page = self._ensure_page(navigate_new_chat=new_chat)
+        if new_chat:
+            self._turn_count = 0
+            self._active_persona_key = ""
+        input_box = self._find_input(page, timeout_ms=6000)
+        if web_model or thinking_level:
+            try:
+                self._apply_web_model_on_page(
+                    page,
+                    web_model,
+                    thinking_level=thinking_level,
+                    strict=False,
+                    cancel_checker=cancel_checker,
+                )
+            except GeminiDriverError:
+                pass
+        baseline_count, baseline_text = self._snapshot_responses(page)
+        completed = self._submit_and_wait_on_page(
+            page,
+            input_box,
+            prompt,
+            images=images,
+            baseline_count=baseline_count,
+            baseline_text=baseline_text,
+            timeout_seconds=timeout_seconds,
+            cancel_checker=cancel_checker,
+            progress_callback=progress_callback,
+        )
+        if persona_key:
+            self._active_persona_key = persona_key
+            self._turn_count += 1
+        elif not new_chat:
+            self._turn_count += 1
+        return completed
