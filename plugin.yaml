@@ -1,9 +1,9 @@
 api: 4
 id: sakura.model.gemini_web
 name: Gemini Web
-author: Custom
+author: YukiRinne
 description: 通过本机浏览器 CDP 连接已登录的 Gemini 网页版，支持每角色独立会话与自动命名、满百轮自动换新、无头后台运行、多模态屏幕感知与官方实时额度监控。
-version: 0.5.2
+version: 0.6.0
 entry: plugin:GeminiWebModelPlugin
 enabled: false
 provides:

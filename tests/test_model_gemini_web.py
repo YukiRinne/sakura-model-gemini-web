@@ -1,4 +1,4 @@
-"""Tests for the native Sakura ModelProvider plugin sakura_model_gemini_web."""
+"""Tests for the native Sakura ModelProvider plugin sakura.model.gemini_web."""
 
 from __future__ import annotations
 
@@ -13,19 +13,18 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SAKURA_ROOT = ROOT / "Sakura"
-PLUGIN_DIR = ROOT / "sakura_model_gemini_web"
+PLUGIN_DIR = ROOT
 for path in (
-    ROOT,
-    SAKURA_ROOT,
     SAKURA_ROOT / "app" / "plugin_sdk",
-    SAKURA_ROOT / "plugins" / "builtin" / "sakura_assistant",
+    SAKURA_ROOT,
+    ROOT,
 ):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
 from app.plugins.inventory import PluginInventory
 from sakura_model import ModelError
-from sakura_model_gemini_web.cdp_driver import (
+from cdp_driver import (
     GeminiDriverError,
     format_web_model_label,
     parse_thinking_level_items,
@@ -33,14 +32,14 @@ from sakura_model_gemini_web.cdp_driver import (
     parse_web_model_items,
     validate_loopback_cdp_url,
 )
-from sakura_model_gemini_web.plugin import GeminiWebModelPlugin
-from sakura_model_gemini_web.profiles import _normalize_models, _normalize_web_models
-from sakura_model_gemini_web.sessions import (
+from plugin import GeminiWebModelPlugin
+from profiles import _normalize_models, _normalize_web_models
+from sessions import (
     CharacterSessionStore,
     format_session_title,
     parse_sidebar_character_sessions,
 )
-from sakura_model_gemini_web.transport import (
+from transport import (
     MAX_IMAGES_PER_REQUEST,
     MODEL_NEW_CHAT,
     MODEL_REUSE_TAB,
@@ -340,9 +339,22 @@ class _MockContext:
 
 
 def test_gemini_web_plugin_manifest_passes_sakura_inventory(tmp_path: Path) -> None:
-    target = tmp_path / "plugins" / "user" / "sakura_model_gemini_web"
-    target.parent.mkdir(parents=True)
-    shutil.copytree(PLUGIN_DIR, target)
+    target = tmp_path / "plugins" / "user" / "sakura.model.gemini_web"
+    target.mkdir(parents=True)
+    for item in (
+        "plugin.yaml",
+        "plugin.py",
+        "profiles.py",
+        "cdp_driver.py",
+        "transport.py",
+        "sessions.py",
+        "config.json",
+        "requirements.txt",
+        "LICENSE",
+        "README.md",
+    ):
+        shutil.copy2(PLUGIN_DIR / item, target / item)
+    shutil.copytree(PLUGIN_DIR / "frontend", target / "frontend")
 
     snapshot = PluginInventory(tmp_path).scan()
     assert len(snapshot.records) == 1
@@ -384,7 +396,7 @@ def test_model_provider_lifecycle_streaming_and_profile_actions(
         assert len(profiles) == 1
         pid = profiles[0]["profileId"]
 
-        import sakura_model_gemini_web.profiles as profiles_mod
+        import profiles as profiles_mod
 
         launch_calls: list[dict[str, Any]] = []
 
@@ -745,7 +757,7 @@ def test_parse_gemini_web_model_items_filters_upsell_and_formats_labels() -> Non
 
 
 def test_usage_auto_refresh_periodic_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import sakura_model_gemini_web.profiles as profiles_mod
+    import profiles as profiles_mod
 
     monkeypatch.setattr(profiles_mod, "USAGE_AUTO_REFRESH_INTERVAL_SECONDS", 0.04)
     port_state = {"open": False}
