@@ -1173,3 +1173,128 @@ def test_multimodal_screen_awareness_payload_and_legacy_model_upgrade(tmp_path: 
     finally:
         for cleanup in reversed(ctx.effects):
             cleanup()
+
+
+def test_persona_key_ignores_dynamic_sakura_suffixes_and_prevents_image_reinjection(tmp_path: Path) -> None:
+    base_persona = "【人格设定】\n你正在扮演「朱雀院椿」，一个常驻桌面的桌宠陪伴人格。\n\n【桌宠运行规则】\n- 温柔陪伴。"
+    segmented_suffix = (
+        "\n\n你必须只返回 JSON，不要使用 Markdown 代码块，不要输出额外解释。\n"
+        '回复 JSON 必须符合以下结构；{"type":"object"}'
+    )
+    visual_suffix = (
+        "\n\n本轮消息包含图片时，最终 JSON 除 segments 外，必须额外包含顶层 visual_observation。\n"
+        "visual_observation 只给系统保存短期视觉记忆。"
+    )
+    event_suffix = "\n\n你正在处理 Sakura 桌宠的主动事件。请用角色语气自然通知用户。"
+    tool_suffix = "\n\n你现在是 Sakura 的桌面陪伴型 Agent。上下文不足时可以调用工具。"
+
+    key_text = compute_persona_key([{"role": "system", "content": base_persona + segmented_suffix}])
+    key_image = compute_persona_key(
+        [{"role": "system", "content": base_persona + segmented_suffix + visual_suffix}]
+    )
+    key_event = compute_persona_key(
+        [{"role": "system", "content": base_persona + event_suffix + segmented_suffix}]
+    )
+    key_tool = compute_persona_key([{"role": "system", "content": base_persona + tool_suffix}])
+    key_edited = compute_persona_key(
+        [{"role": "system", "content": base_persona + "\n新增加一条性格设定。" + segmented_suffix}]
+    )
+
+    assert key_text == key_image
+    assert key_text == key_event
+    assert key_text == key_tool
+    assert key_edited != key_text
+
+    # Regression: incremental mode (include_history=False) must NOT re-inject [System]
+    # even when there is no assistant turn in the snippet, and must include a concise
+    # visual_observation hint when schema requires it.
+    schema = {
+        "type": "object",
+        "required": ["segments", "visual_observation"],
+        "properties": {
+            "segments": {"type": "array"},
+            "visual_observation": {"type": "object"},
+        },
+    }
+    prompt_img, images = build_request_payload(
+        [
+            {"role": "system", "content": base_persona + segmented_suffix + visual_suffix},
+            {"role": "user", "content": "第一句"},
+            {"role": "assistant", "content": '{"segments":[{"ja":"はい","zh":"好"}]}'},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "帮我看下这张图"},
+                    {
+                        "type": "image",
+                        "dataUrl": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK1kAAAAASUVORK5CYII=",
+                    },
+                ],
+            },
+        ],
+        include_history=False,
+        response_format={"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}},
+    )
+    assert len(images) == 1
+    assert "[System]" not in prompt_img
+    assert "朱雀院椿" not in prompt_img
+    assert "帮我看下这张图" in prompt_img
+    assert "visual_observation" in prompt_img
+
+    # Proactive event without assistant messages in the payload must also skip [System]
+    # when reusing an existing session (include_history=False).
+    prompt_evt, _ = build_request_payload(
+        [
+            {"role": "system", "content": base_persona + event_suffix + segmented_suffix},
+            {"role": "user", "content": "提醒用户该休息了"},
+        ],
+        include_history=False,
+    )
+    assert "[System]" not in prompt_evt
+    assert "朱雀院椿" not in prompt_evt
+    assert "提醒用户该休息了" in prompt_evt
+
+    # Legacy v0.5.1 store record (personaKeyVersion=1, old full-system hash) migrates cleanly
+    # to personaKeyVersion=2 without falsely triggering persona_edited.
+    import json
+
+    store_path = tmp_path / "legacy_sessions.json"
+    store_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "characters": {
+                    "char-tsubaki": {
+                        "characterKey": "char-tsubaki",
+                        "characterId": "char-tsubaki",
+                        "characterName": "朱雀院椿",
+                        "personaKey": "legacy_v1_hash00",
+                        "sessionIndex": 1,
+                        "sessionUrl": "https://gemini.google.com/app/conv_tsubaki_1",
+                        "title": "朱雀院椿1",
+                        "turnCount": 5,
+                        "renamed": True,
+                        "updatedAt": 1700000000,
+                    }
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    store = CharacterSessionStore(store_path)
+    loaded = store.get("char-tsubaki")
+    assert loaded is not None
+    assert loaded["personaKeyVersion"] == 1
+    migrated = store.upsert(
+        "char-tsubaki",
+        character_id="char-tsubaki",
+        character_name="朱雀院椿",
+        persona_key=key_text,
+        session_index=1,
+        session_url="https://gemini.google.com/app/conv_tsubaki_1",
+        turn_count=6,
+        renamed=True,
+    )
+    assert migrated["personaKeyVersion"] == 2
+    assert migrated["personaKey"] == key_text

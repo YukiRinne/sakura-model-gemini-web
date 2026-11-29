@@ -49,15 +49,42 @@ _ISO_TIMESTAMP_RE = re.compile(
     r"20\d{2}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?"
 )
 
+PERSONA_KEY_VERSION = 2
+
+# Dynamic Sakura host suffixes appended after the character card in messages[0]
+# (vary per turn depending on whether images, tools, or proactive events are active).
+_DYNAMIC_SYSTEM_SUFFIX_MARKERS: tuple[str, ...] = (
+    "你必须只返回 JSON，不要使用 Markdown 代码块，不要输出额外解释。",
+    "本轮消息包含图片时，最终 JSON 除 segments 外，必须额外包含顶层 visual_observation。",
+    "你现在是 Sakura 的桌面陪伴型 Agent。",
+    "你会收到上一轮工具调用结果。",
+    "你正在处理 Sakura 桌宠的主动事件。",
+    "主动获取上下文策略：",
+    "[Sakura runtime context supplied by the host;",
+)
+
+
+def extract_persona_core(system_text: str) -> str:
+    """Strip Sakura's per-turn dynamic protocol/visual/tool/event suffixes from system prompt."""
+    text = str(system_text or "").strip()
+    if not text:
+        return ""
+    cutoff = len(text)
+    for marker in _DYNAMIC_SYSTEM_SUFFIX_MARKERS:
+        idx = text.find(marker)
+        if idx > 0 and idx < cutoff:
+            cutoff = idx
+    return text[:cutoff].strip()
+
 
 def compute_persona_key(messages: list[Mapping[str, Any]]) -> str:
-    """Compute a stable hash of the character card system prompt (ignoring dynamic timestamps)."""
+    """Compute a stable hash of the character card core (ignoring dynamic suffixes & timestamps)."""
     for item in messages:
         if not isinstance(item, Mapping):
             continue
         role = str(item.get("role") or "").strip().lower()
         if role in {"system", "developer"}:
-            body = _flatten_content(item.get("content"))
+            body = extract_persona_core(_flatten_content(item.get("content")))
             if body:
                 normalized = _ISO_TIMESTAMP_RE.sub("<TS>", body)
                 normalized = re.sub(r"\s+", " ", normalized).strip()
@@ -226,8 +253,16 @@ def build_request_payload(
         for idx, item in enumerate(valid_messages):
             if str(item.get("role") or "user").strip().lower() == "assistant":
                 last_assistant = idx
-        selected = valid_messages[last_assistant + 1 :] if last_assistant >= 0 else valid_messages
-        use_role_tags = last_assistant < 0
+        if last_assistant >= 0:
+            selected = valid_messages[last_assistant + 1 :]
+        elif (
+            len(valid_messages) > 1
+            and str(valid_messages[0].get("role") or "").strip().lower() in {"system", "developer"}
+        ):
+            selected = valid_messages[1:]
+        else:
+            selected = valid_messages
+        use_role_tags = False
 
     images: list[dict[str, str]] = []
     normalized: list[tuple[str, str]] = []
@@ -276,6 +311,12 @@ def build_request_payload(
         )
         schema = _extract_json_schema(response_format)
         if schema is not None:
+            props = schema.get("properties")
+            if not include_history and isinstance(props, Mapping) and "visual_observation" in props:
+                requirement += (
+                    "\nInclude top-level visual_observation with an objective factual summary of "
+                    "the attached image(s) (not in-character; redact secrets/tokens as [REDACTED])."
+                )
             compact_schema = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
             if len(compact_schema) <= MAX_EMBEDDED_SCHEMA_CHARS:
                 requirement += f"\nJSON Schema:\n{compact_schema}"

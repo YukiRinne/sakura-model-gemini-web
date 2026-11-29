@@ -20,6 +20,7 @@ try:
     from .sessions import (
         CharacterSessionStore,
         DEFAULT_MAX_TURNS_PER_SESSION,
+        PERSONA_KEY_VERSION,
         canonical_session_url,
         extract_conversation_id,
         format_session_title,
@@ -29,6 +30,7 @@ except ImportError:
     from sessions import (  # type: ignore[no-redef]
         CharacterSessionStore,
         DEFAULT_MAX_TURNS_PER_SESSION,
+        PERSONA_KEY_VERSION,
         canonical_session_url,
         extract_conversation_id,
         format_session_title,
@@ -1317,8 +1319,12 @@ class GeminiWebCDPDriver:
         if max_turns > 0 and effective_turns >= max_turns:
             return _fresh_plan(saved_index + 1, force_nav=True)
 
+        saved_key_version = int(record.get("personaKeyVersion") or 1)
         persona_edited = bool(
-            persona_key and record.get("personaKey") and persona_key != record["personaKey"]
+            saved_key_version >= PERSONA_KEY_VERSION
+            and persona_key
+            and record.get("personaKey")
+            and persona_key != record["personaKey"]
         )
         return {
             "characterKey": character_key,

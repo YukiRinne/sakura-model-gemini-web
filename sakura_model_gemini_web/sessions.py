@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 DEFAULT_MAX_TURNS_PER_SESSION = 100
+PERSONA_KEY_VERSION = 2
 _CONV_PATH_RE = re.compile(r"/app/([A-Za-z0-9_-]{6,})")
 
 
@@ -115,6 +116,7 @@ class CharacterSessionStore:
                     "characterId": str(item.get("characterId") or ""),
                     "characterName": character_name,
                     "personaKey": str(item.get("personaKey") or ""),
+                    "personaKeyVersion": max(1, int(item.get("personaKeyVersion") or 1)),
                     "sessionIndex": session_index,
                     "sessionUrl": session_url,
                     "title": str(item.get("title") or format_session_title(character_name, session_index)),
@@ -155,6 +157,7 @@ class CharacterSessionStore:
             "characterId": str(character_id or ""),
             "characterName": clean_name,
             "personaKey": str(persona_key or ""),
+            "personaKeyVersion": PERSONA_KEY_VERSION,
             "sessionIndex": idx,
             "sessionUrl": canonical_session_url(session_url),
             "title": format_session_title(clean_name, idx),
